@@ -50,6 +50,15 @@ def fake_runner(command, env, **kwargs):
                 commit_s=0,
                 eos=True,
             )
+            if "CLOVER_DRAFT_K" in env:
+                k = int(env["CLOVER_DRAFT_K"])
+                if k == 2:
+                    # Same two outputs, now produced by two rounds with zero accepted proposals.
+                    d.update(rounds=2, drafted=2 * (w - 1), accepted=0, accepted_lengths=[0, 0])
+                work, _ = report.verification_work(
+                    d["accepted_lengths"], [w] * d["rounds"], 0, False
+                )
+                d.update(draft_k=k, committed_prefix=d["prompt_tokens"] + 2, verification=work)
             print(json.dumps(d), file=f)
             if "CLOVER_TRACE" in env:
                 for rnd in range(1 if w else 2):
@@ -168,6 +177,38 @@ class Benchmark(unittest.TestCase):
         self.launch("--dry-run")
         self.assertTrue((self.out / "requests.json").exists())
         self.assertFalse((self.out / "comparison.csv").exists())
+
+    def test_cpu_draft_k_allows_different_acceptance(self):
+        self.launch("--widths", "8", "--draft-k", "2", "4", "2")
+        rows = self.read("draft_summary.csv")
+        self.assertEqual([r["draft_k"] for r in rows], ["0", "8", "4", "2"])
+        self.assertEqual([r["decoded"] for r in rows], ["12"] * 4)
+        self.assertEqual(float(rows[-1]["acceptance"]), 0.0)
+        self.assertEqual(float(rows[1]["acceptance"]), 1 / 7)
+        self.assertTrue(all(r["valid"] == "True" for r in rows))
+        command = json.loads((self.out / "00-draft-2/command.json").read_text())
+        argv = command["argv"]
+        self.assertEqual(argv[argv.index("-ngl") + 1], "0")
+        self.assertEqual(command["env"]["CLOVER_DRAFT_K"], "2")
+        self.assertEqual(command["env"]["SPEC_SELF_VERIFY_EXPERTS"], "0")
+        with patch.object(sys, "argv", ["bench", "report", str(self.out)]):
+            bench.main()
+
+    def test_draft_k_is_opt_in(self):
+        with patch.dict(os.environ, CLOVER_DRAFT_K="2"):
+            self.launch()
+        path = self.out / "00-gpu-16/results.jsonl"
+        self.assertNotIn("draft_k", json.loads(path.read_text().splitlines()[0]))
+
+    def test_draft_k_requires_isolated_width(self):
+        for flags in (["--widths", "4", "8"], ["--trace"], ["--verify-chunks", "1"]):
+            with self.assertRaisesRegex(ValueError, "Draft K"):
+                self.launch("--draft-k", "4", *flags)
+
+    def test_draft_k_output_drift(self):
+        with patch.dict(os.environ, MISMATCH="1"), self.assertRaises(SystemExit):
+            self.launch("--draft-k", "2")
+        self.assertTrue(all(r["speedup_vs_ar"] == "" for r in self.read("draft_summary.csv")))
 
 
 class Logic(unittest.TestCase):

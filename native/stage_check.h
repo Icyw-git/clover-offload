@@ -29,8 +29,8 @@ inline void self_test() {
     for (int i = 0; i < dim*k*tokens; ++i) input[i] = (i % 7) - 3;
     for (int i = 0; i < k*tokens; ++i) routes[i] = (i/k == 1 ? 128 : 24) + (i*5 % k);
 
-    auto check = [&](const float *matrix, const float *result) {
-        for (int i = 0; i < k*tokens; ++i) {
+    auto check = [&](const float *matrix, const float *result, int count = 8) {
+        for (int i = 0; i < count*tokens; ++i) {
             for (int r = 0; r < rows; ++r) {
                 float expected = 0;
                 for (int j = 0; j < dim; ++j)
@@ -39,6 +39,22 @@ inline void self_test() {
             }
         }
     };
+    {
+        // Both graphs use three rows. Alternating K must not reuse the wrong shape.
+        Projection p(gpu.get(), w, 0, 16);
+        auto *small_x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, 4, tokens);
+        auto *small_ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 4, tokens);
+        std::copy_n(input, dim*4*tokens, static_cast<float *>(small_x->data));
+        std::copy_n(routes, 4*tokens, static_cast<int32_t *>(small_ids->data));
+        auto *small_y = ggml_mul_mat_id(ctx.get(), w, small_x, small_ids);
+        p.run(small_y, nullptr, 0, 4);
+        check(weights, static_cast<float *>(small_y->data), 4);
+        p.run(y, nullptr, 0);
+        check(weights, output);
+        p.run(small_y, nullptr, 0, 4);
+        check(weights, static_cast<float *>(small_y->data), 4);
+        require(p.stats.tiles == 3 && p.stats.demand == 16, "mixed top-k cache reuse");
+    }
     {
         Projection p(gpu.get(), w, 0, k);
         p.run(y, nullptr, 0);

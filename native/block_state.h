@@ -18,6 +18,7 @@ struct VerifyStats {
 // [0, begin_) passed verification but becomes durable only on commit().
 class BlockState {
     int chunk_;
+    int draft_k_; // Zero preserves the model's default.
     bool adaptive_ = false;
     int begin_ = 0;
     VerifyStats stats_;
@@ -35,8 +36,15 @@ class BlockState {
     }
 
 public:
-    explicit constexpr BlockState(int prefix, int chunk = 0) : chunk_(chunk), prefix_(prefix) {
+    explicit constexpr BlockState(int prefix, int chunk = 0, int draft_k = 0)
+        : chunk_(chunk), draft_k_(draft_k), prefix_(prefix) {
         if (chunk < 0 || chunk > 32) throw std::invalid_argument("CLOVER_VERIFY_CHUNK must be 0..32");
+        if (draft_k < 0 || draft_k > 8) throw std::invalid_argument("CLOVER_DRAFT_K must be 0..8");
+    }
+
+    constexpr int draft_k() const { return draft_k_; }
+    constexpr int projection_k() const {
+        return phase_ == Phase::Draft && draft_k_ ? draft_k_ : 8;
     }
 
     void select_chunk(int chunk) {

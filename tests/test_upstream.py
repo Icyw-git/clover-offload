@@ -45,12 +45,14 @@ class UpstreamPatch(unittest.TestCase):
         events = [
             "control.draft(",
             "kv.visit(ctx, control);",
+            "llama_set_n_expert_used(ctx, control.draft_k());",
             "llama_set_causal_attn(ctx, false)",
             "llama_set_causal_attn(ctx, true)",
             "checkpoint();",
             "restore(ctx, state, pos);",
             "control.verify();",
             "kv.visit(ctx, control);",
+            "llama_set_n_expert_used(ctx, opt.verify_experts);",
             "common_self_decode(ctx, part, pos + begin, true);",
             "control.verify_chunks(",
             "const bool device_selected = self_decode(",
@@ -71,6 +73,9 @@ class UpstreamPatch(unittest.TestCase):
         self.assertIn("control.ar(pos);", runner)
         self.assertIn("committed_prefix", runner)
         self.assertIn("CLOVER_VERIFY_CHUNK", runner)
+        self.assertIn("CLOVER_DRAFT_K", runner)
+        self.assertIn("verify_experts != 8", runner)
+        self.assertEqual(body.count("llama_set_n_expert_used("), 2)
         self.assertIn("control.stats().rows", runner)
         self.assertIn("global_row < 0 ? row : global_row", body)
         self.assertIn("if (begin) kv.visit(ctx, control);", body)

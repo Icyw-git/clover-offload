@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/common/block_state.h
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,127 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -21,6 +21,7 @@
 +// [0, begin_) passed verification but becomes durable only on commit().
 +class BlockState {
 +    int chunk_;
++    int draft_k_; // Zero preserves the model's default.
 +    bool adaptive_ = false;
 +    int begin_ = 0;
 +    VerifyStats stats_;
@@ -38,8 +39,15 @@
 +    }
 +
 +public:
-+    explicit constexpr BlockState(int prefix, int chunk = 0) : chunk_(chunk), prefix_(prefix) {
++    explicit constexpr BlockState(int prefix, int chunk = 0, int draft_k = 0)
++        : chunk_(chunk), draft_k_(draft_k), prefix_(prefix) {
 +        if (chunk < 0 || chunk > 32) throw std::invalid_argument("CLOVER_VERIFY_CHUNK must be 0..32");
++        if (draft_k < 0 || draft_k > 8) throw std::invalid_argument("CLOVER_DRAFT_K must be 0..8");
++    }
++
++    constexpr int draft_k() const { return draft_k_; }
++    constexpr int projection_k() const {
++        return phase_ == Phase::Draft && draft_k_ ? draft_k_ : 8;
 +    }
 +
 +    void select_chunk(int chunk) {
@@ -207,7 +215,18 @@
          return static_cast<const float *>(adjusted.data());
      };
      auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
-@@ -163,38 +174,57 @@
+@@ -141,7 +152,9 @@
+     // so a block of width 16 supplies 15 proposals.
+     std::vector<llama_token> block(width, llama_vocab_mask(vocab));
+     block[0] = pending;
+-    llama_set_n_expert_used(ctx, 0);
++    llama_set_n_expert_used(ctx, control.draft_k());
++    if (control.draft_k() && llama_n_expert_used(ctx) != control.draft_k())
++        throw std::runtime_error("draft top-k override did not take effect");
+     llama_set_causal_attn(ctx, false);
+ 
+     if (self_decode(ctx, block, pos, true, selection, nullptr, backend_penalties, &entries)) {
+@@ -163,38 +176,59 @@
          restore(ctx, state, pos);
      }
      result.draft_s = seconds(t);
@@ -219,6 +238,8 @@
 -    // Causal row n predicts block[n + 1]. Accept consecutive proposals from the left:
 -    // after the first rejection, later rows were conditioned on a token we will discard.
 -    // Row n also supplies the next pending token, including when every proposal passes.
++    if (control.draft_k() && llama_n_expert_used(ctx) != 8)
++        throw std::runtime_error("verification must restore top-8");
      int n = 0;
 -    if (device_selected) {
 -        result.gpu_verify = true;
@@ -292,7 +313,7 @@
 +                                     const common_self_penalty * penalties, clover::BlockState & control, clover::KvProbe & kv);
 --- /dev/null
 +++ b/examples/speculative-self/block_check.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,121 @@
 +#pragma once
 +
 +#include "block_state.h"
@@ -326,6 +347,23 @@
 +    return state.prefix() == pos + 1;
 +}
 +static_assert(block_test(), "speculative prefix and block lifecycle");
++
++constexpr bool draft_k_test() {
++    for (int k = 0; k <= 8; ++k) {
++        BlockState state(0, 0, k);
++        state.draft(0, 8);
++        if (state.projection_k() != (k ? k : 8)) return false;
++        state.verify();
++        if (state.projection_k() != 8) return false;
++        state.accept(1, false);
++        if (state.phase() != Phase::Replay || state.projection_k() != 8) return false;
++        state.commit();
++        state.ar(2);
++        if (state.projection_k() != 8) return false;
++    }
++    return true;
++}
++static_assert(draft_k_test(), "reduced top-k is confined to draft");
 +
 +// A synthetic greedy verifier selects the proposal until row 'stop'.
 +// It can only inspect rows from the most recently decoded chunk.
@@ -801,7 +839,7 @@
 +} // namespace clover
 --- /dev/null
 +++ b/examples/speculative-self/ggml_stage.h
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,514 @@
 +#pragma once
 +
 +// Experimental standalone-runner adapter. Selected CPU MoE down projections,
@@ -906,6 +944,8 @@
 +    size_t ready = 0, pending = 0;
 +    size_t first_ready = 0, first_pending = 0;
 +    size_t draft = 0, verify = 0, replay = 0, ar = 0;
++    size_t draft_loads = 0, verify_loads = 0, replay_loads = 0, ar_loads = 0;
++    size_t draft_routes = 0, target_routes = 0;
 +    double wait_us = 0;
 +};
 +
@@ -916,7 +956,7 @@
 +    int layer;
 +    Arena storage;
 +    ggml_tensor *weights;
-+    std::map<int, std::unique_ptr<Graph>> graphs;
++    std::map<std::pair<int, int>, std::unique_ptr<Graph>> graphs;
 +    std::shared_ptr<Transfer> transfer;
 +    FileStats io;
 +    ExpertCache cache; // drain before destroying io or CUDA storage
@@ -953,11 +993,10 @@
 +        io = {};
 +    }
 +
-+    void run(ggml_tensor *dst, const Json *table, int budget) {
++    void run(ggml_tensor *dst, const Json *table, int budget, int k = 8) {
 +        auto *w = dst->src[0];
 +        auto *x = dst->src[1];
 +        auto *ids = dst->src[2];
-+        constexpr int k = 8;
 +        require(w->data == base && w->nb[2] == bytes && w->ne[2] == 256,
 +                "expert storage changed within a request");
 +        const int tokens = static_cast<int>(ids->ne[1]);
@@ -979,7 +1018,7 @@
 +            auto *first = routes.data() + start*k;
 +            const int n = batch_tokens(first, tokens-start, k, 256, static_cast<int>(cache.capacity()));
 +            require(n > 0, "one token exceeds cache capacity");
-+            auto &g = graphs[n];
++            auto &g = graphs[{n, k}];
 +            if (!g) g = std::make_unique<Graph>(backend, weights, k, n);
 +            auto begin = Clock::now();
 +            RoutedBatch batch(cache, layer, first, n*k);
@@ -1042,6 +1081,10 @@
 +                {"bytes_per_expert",bytes},{"weight_cache_bytes",bytes*cache.capacity()}};
 +        result["phases"] = {{"draft",stats.draft},{"verify",stats.verify},
 +                            {"replay",stats.replay},{"ar",stats.ar}};
++        result["phase_loads"] = {{"draft",stats.draft_loads},{"verify",stats.verify_loads},
++                                 {"replay",stats.replay_loads},{"ar",stats.ar_loads}};
++        result["draft_routes"] = stats.draft_routes;
++        result["target_routes"] = stats.target_routes;
 +        if (transfer->file) {
 +            result["dram_hits"] = io.dram_hits;
 +            result["file_experts"] = io.file_experts;
@@ -1155,15 +1198,20 @@
 +            }
 +            auto &stats = layer.projection->stats;
 +            const Phase phase = s.control->phase();
++            const auto *table = phase == Phase::Draft && s.budget ? &layer.ranking : nullptr;
++            const auto before = stats.demand;
++            layer.projection->run(dst, table, s.budget, s.control->projection_k());
++            const auto loads = stats.demand - before;
++            const auto routes = ggml_nelements(dst->src[2]);
++            if (phase == Phase::Draft) stats.draft_routes += routes;
++            else stats.target_routes += routes;
 +            switch (phase) {
-+                case Phase::Draft:  ++stats.draft;  break;
-+                case Phase::Verify: ++stats.verify; break;
-+                case Phase::Replay: ++stats.replay; break;
-+                case Phase::AR:     ++stats.ar;     break;
++                case Phase::Draft:  ++stats.draft;  stats.draft_loads += loads;  break;
++                case Phase::Verify: ++stats.verify; stats.verify_loads += loads; break;
++                case Phase::Replay: ++stats.replay; stats.replay_loads += loads; break;
++                case Phase::AR:     ++stats.ar;     stats.ar_loads += loads;     break;
 +                default: throw std::logic_error("projection outside a decode phase");
 +            }
-+            const auto *table = phase == Phase::Draft && s.budget ? &layer.ranking : nullptr;
-+            layer.projection->run(dst, table, s.budget);
 +            return 1;
 +        } catch (const std::exception &e) {
 +            std::fprintf(stderr, "Clover layer %d failed: %s\n", layer.id, e.what());
@@ -1555,11 +1603,13 @@
      llama_memory_clear(llama_get_memory(ctx), true);
      llama_set_causal_attn(ctx, true);
      llama_set_n_expert_used(ctx, 0);
-@@ -107,11 +112,16 @@
+@@ -107,11 +112,18 @@
          text += common_token_to_piece(vocab, t, true);
          return llama_vocab_is_eog(vocab, t) || int(generated.size()) >= limit;
      };
-+    clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0));
++    clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0), env_int("CLOVER_DRAFT_K", 0));
++    if (control.draft_k() && (!width || !exact || verify_experts != 8))
++        throw std::invalid_argument("draft top-k requires speculative greedy decoding with top-8 verification");
 +    clover::KvProbe kv(std::getenv("CLOVER_KV"));
      bool done = emit(pending);
      while (!done && pos < int(llama_n_ctx_seq(ctx))) {
@@ -1572,7 +1622,7 @@
              if (common_self_decode(ctx, { pending }, pos++, true, width == 0 && !penalized ? selection : nullptr)) {
                  ++gpu_ar;
                  pending = selected.best[0];
-@@ -123,14 +133,20 @@
+@@ -123,14 +135,20 @@
                  }
                  pending = best(logits.data(), nv);
              }
@@ -1595,10 +1645,11 @@
          accepted += n;
          pos += n + 1;
          gpu_draft += round.gpu_draft;
-@@ -161,6 +177,14 @@
+@@ -161,6 +179,15 @@
          { "gpu_draft", gpu_draft },
          { "gpu_verify", gpu_verify },
          { "gpu_ar", gpu_ar },
++        { "draft_k", control.draft_k() },
 +        { "committed_prefix", control.prefix() },
 +        { "verification", {{"chunk",control.reported_chunk()}, {"calls",control.stats().calls},
 +             {"rows",control.stats().rows}, {"replay_rows",control.stats().replay_rows},
@@ -1610,7 +1661,7 @@
          { "accepted_lengths", accepted_lengths },
          { "drafted", drafted },
          { "accepted", accepted },
-@@ -172,6 +196,22 @@
+@@ -172,6 +199,22 @@
  }
  
  int main(int argc, char ** argv) try {
@@ -1633,7 +1684,7 @@
      common_params params;
      params.sampling.temp = 0.0f;
      if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI, usage)) {
-@@ -184,6 +224,8 @@
+@@ -184,6 +227,8 @@
      }
      params.sampling.backend_sampling = false;
      params.warmup                    = false;
@@ -1642,7 +1693,7 @@
      common_init();
      llama_backend_init();
      if (opt.rollback) {
-@@ -223,6 +265,7 @@
+@@ -223,6 +268,7 @@
      }
  
      const auto *  vocab = llama_model_get_vocab(model);
@@ -1652,7 +1703,7 @@
          results.open(path);
 --- /dev/null
 +++ b/examples/speculative-self/stage_check.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,107 @@
 +#pragma once
 +
 +#include "ggml_stage.h"
@@ -1684,8 +1735,8 @@
 +    for (int i = 0; i < dim*k*tokens; ++i) input[i] = (i % 7) - 3;
 +    for (int i = 0; i < k*tokens; ++i) routes[i] = (i/k == 1 ? 128 : 24) + (i*5 % k);
 +
-+    auto check = [&](const float *matrix, const float *result) {
-+        for (int i = 0; i < k*tokens; ++i) {
++    auto check = [&](const float *matrix, const float *result, int count = 8) {
++        for (int i = 0; i < count*tokens; ++i) {
 +            for (int r = 0; r < rows; ++r) {
 +                float expected = 0;
 +                for (int j = 0; j < dim; ++j)
@@ -1694,6 +1745,22 @@
 +            }
 +        }
 +    };
++    {
++        // Both graphs use three rows. Alternating K must not reuse the wrong shape.
++        Projection p(gpu.get(), w, 0, 16);
++        auto *small_x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, 4, tokens);
++        auto *small_ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 4, tokens);
++        std::copy_n(input, dim*4*tokens, static_cast<float *>(small_x->data));
++        std::copy_n(routes, 4*tokens, static_cast<int32_t *>(small_ids->data));
++        auto *small_y = ggml_mul_mat_id(ctx.get(), w, small_x, small_ids);
++        p.run(small_y, nullptr, 0, 4);
++        check(weights, static_cast<float *>(small_y->data), 4);
++        p.run(y, nullptr, 0);
++        check(weights, output);
++        p.run(small_y, nullptr, 0, 4);
++        check(weights, static_cast<float *>(small_y->data), 4);
++        require(p.stats.tiles == 3 && p.stats.demand == 16, "mixed top-k cache reuse");
++    }
 +    {
 +        Projection p(gpu.get(), w, 0, k);
 +        p.run(y, nullptr, 0);

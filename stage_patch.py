@@ -123,6 +123,19 @@ def patch_step(source):
         )
 
     source = patch_verifier(once(source, signature, overload))
+    source = once(
+        source,
+        r"^    llama_set_n_expert_used\(ctx, 0\);$",
+        "    llama_set_n_expert_used(ctx, control.draft_k());\n"
+        "    if (control.draft_k() && llama_n_expert_used(ctx) != control.draft_k())\n"
+        '        throw std::runtime_error("draft top-k override did not take effect");',
+    )
+    source = once(
+        source,
+        r"^    llama_set_n_expert_used\(ctx, opt.verify_experts\);$",
+        r"\g<0>" + "\n    if (control.draft_k() && llama_n_expert_used(ctx) != 8)\n"
+        '        throw std::runtime_error("verification must restore top-8");',
+    )
     # Enter verify only after the non-causal preview has been discarded.
     for anchor, action in (
         (
@@ -152,7 +165,9 @@ def patch_control(source):
         ),
         (
             r"^([ \t]*)bool done = emit\(pending\);",
-            r'\1clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0));\n'
+            r'\1clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0), env_int("CLOVER_DRAFT_K", 0));\n'
+            r"\1if (control.draft_k() && (!width || !exact || verify_experts != 8))\n"
+            r'\1    throw std::invalid_argument("draft top-k requires speculative greedy decoding with top-8 verification");\n'
             r'\1clover::KvProbe kv(std::getenv("CLOVER_KV"));\n\g<0>',
         ),
         (
@@ -169,6 +184,7 @@ def patch_control(source):
         ),
         (
             r'^([ \t]*)\{\s*"accepted_lengths"\s*,\s*accepted_lengths\s*\},',
+            r'\1{ "draft_k", control.draft_k() },\n'
             r'\1{ "committed_prefix", control.prefix() },\n'
             r'\1{ "verification", {{"chunk",control.reported_chunk()}, {"calls",control.stats().calls},\n'
             r'\1     {"rows",control.stats().rows}, {"replay_rows",control.stats().replay_rows},\n'

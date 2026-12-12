@@ -1,5 +1,77 @@
 # Clover 单卡推理实验
 
+## v13 降低 Draft 的专家搬运成本
+
+沿用 v10 固定版本的 dllm.cpp 和原有 common_self_spec_step。这个版本可以在实际推理时单独降低非因果 Draft 的 Top-K。Verify、拒绝后的因果前缀回放和 AR 始终使用模型的 Top-8。优先选驻留专家和保护上一轮 Verify 专家两种策略只做离线回放。默认推理行为保持不变。
+
+### 可以先在无 GPU 的机器上做什么
+
+在项目根目录用 Python 3.11 或更新版本执行。各命令的输出目录请使用新路径。
+
+```bash
+python -B -m unittest discover -s tests
+python -B draft_replay.py --demo --out runs/draft-demo
+python -B bench.py run --draft-k 2 4 6 --widths 8 --repeats 3 --requests examples/kv-plan.json --dry-run --out runs/draft-plan
+```
+
+examples/v13 中包含离线参数和 135 行合成结果。最后一条命令只检查 15 个运行配置。若有配对的 v12 路由，可直接执行下列命令。
+
+```bash
+python -B draft_replay.py --routes runs/v12-inputs/routes --width 8 --calibration 6 --draft-k 2 4 6 --slots 16 32 64 --out runs/draft-trace
+```
+
+离线对照固定上游 Top-8 路由、接受长度和输出，按整 token 分批并模拟每层 LRU。每个请求清空缓存。保留校准切分，只在留出请求上计数。复用 v12 的 AR 输出对齐检查。真实路由文件按记录顺序取前 K 个 ID，文件没有路由分数。将一条 Top-8 轨迹截短无法还原真实降 K 后的隐状态、路由和接受率。
+
+- draft_k = 0 表示逐 token AR。其他数值只影响 Draft 每行访问的专家数。
+- prefer_hits 在本层进入 Draft 时获取缓存快照。每行从原有八个候选中优先选择已驻留的专家，保留选中子集在原行的相对顺序。不会使用本轮 Verify 数据。
+- protect_verify 在 Draft 发生缺失时优先淘汰上一轮 Verify 集合以外的专家。若找不到则回到普通 LRU。正在计算的批次始终受保护。没有额外预取。
+- traffic_vs_ar 和 traffic_vs_full 分别以相同容量的 AR 和普通 Top-8 Draft 为分母。小于 1 表示整轮设备权重载入次数更少。这里只计算所选 MoE down projection 的载入，不模拟 SSD 延时、算力或吞吐量。
+
+### 受控回放结果
+
+W = 8，40 层，种子 19、20、21。每轮提交 2、4、8 个输入，包含旧 pending。每层 16、32 或 64 个设备槽。每个组合合并三个种子的 144 个留出解码 token。为避免合成器总把共享专家排在前面，每个 token 的八个 Draft ID 先随机重排一次，所有策略使用同一排列。顺序变化也会改变 LRU 的淘汰顺序，v13 比值统一使用本轮 Top-8 对照。
+
+下表固定每层 32 槽、每轮接受全部 7 个提议。未开启上一轮 Verify 保护。
+
+| 策略 | Draft 载入 | Verify 载入 | 总载入 | 总载入 / AR |
+| --- | ---: | ---: | ---: | ---: |
+| AR | 0 | 0 | 17,616 | 1.000 |
+| Draft Top-8 | 15,919 | 12,094 | 28,013 | 1.590 |
+| Draft 取 2 个 | 6,468 | 13,916 | 20,384 | 1.157 |
+| Draft 取 2 个，优先驻留 | 4,665 | 14,577 | 19,242 | 1.092 |
+
+优先驻留相对普通取 2 个少了 1,803 次 Draft 载入，同时 Verify 增加 661 次，净节省 1,142 次。关闭保护时，比较相同容量、提交长度和 K 的 27 组，优先驻留均减少了总载入。关闭优先驻留时，36 组中开启上一轮保护有 6 组减少、27 组持平、3 组增加，最大降幅约 0.35%。所有 Block 组合的总载入次数仍高于 AR。结果只描述这组合成路由。
+
+### 实际模型对照
+
+bench.py run --draft-k 使用 CPU 控制补丁并固定 -ngl 0。stage.py run --draft-k 使用 CUDA staging 补丁。传入 1 到 7 的候选值，脚本自动补齐 AR 和 Draft Top-8 对照。两条路径均为单一草拟宽度、greedy、整块验证、回放提交，各重复轮换组别顺序。与动态宽度、分段验证和预取实验分开。stage 路径所有组使用同一份 demand.json，关闭预取，固定专家槽位、文件和 DRAM 配置。
+
+控制面通过 CLOVER_DRAFT_K 控制 llama_set_n_expert_used。未设置或为 0 时 Draft 使用模型默认值。显式 K 的实验会验证上下文中的有效 K，恢复前缀后再将 Verify 切回 8。GPU 路径按行数与 K 共同缓存 GGML 计算图，逐层核对路由张量形状，记录 Draft、Verify、Replay 和 AR 各自的需求载入次数。构建内置的 --clover-check 还会执行相同行数下 4、8、4 的切换，并与 CPU 点积参考比较。
+
+CPU 机器若具备模型、分词器、CMake、C++17 编译器和足够内存，可用已有固定版本源码构建。控制和 staging 补丁各自独立，stage.py build 自动选择，不要叠加。
+
+```bash
+python stage.py build --cpu-control --source build-clover/trace --checkout build-clover/control-v13
+python bench.py prepare --max-tokens 32 --output draft-requests.json
+python bench.py run --runner build-clover/control-v13/build/bin/llama-speculative-self \
+    --requests draft-requests.json --draft-k 2 4 6 --widths 8 --repeats 1 --out runs/draft-cpu
+python bench.py report runs/draft-cpu
+```
+
+Linux 单卡联调可先复用 v12 的配对采样目录。没有路由时第一条命令会准备采样，--fetch 允许下载缺失的 GGUF。
+
+```bash
+python deploy.py all --stage-trace 8 --trace-ar --fetch --smoke --out runs/v13-inputs
+python stage.py build --source build-clover/trace --checkout build-clover/stage-v13
+python stage.py run --checkout build-clover/stage-v13 --routes runs/v13-inputs/routes \
+    --width 8 --layers 0 1 --cache-mib 48 --dram-mib 256 --draft-k 2 4 6 --smoke --out runs/check-v13
+python stage.py report runs/check-v13
+```
+
+正式实验去掉两处 --smoke 并使用新输出目录。路由采集只用于校准槽位。所有 Top-K 组都重新跑模型，允许实际接受长度发生变化。运行时 K 作用于全模型，载入字节统计只覆盖 --layer 或 --layers 指定的 down projection。若要逐层对齐离线结果，先检查 allocation.csv 的实际槽位。
+
+先看 draft_pairs.csv 的 first_difference 和 valid。逐请求对齐第 0 次 greedy AR，核对同次 AR 与 Top-8 草拟。输出不一致时停止并留空相应加速比。draft_summary.csv 的 acceptance 是接受提议数除以草拟提议数。decoded_per_round 用真实发出的解码 token 除以轮数，排除首个预填充输出。最后一轮可能被 EOS 或输出上限截短。比较 speedup_vs_ar、speedup_vs_full 和每个解码 token 的权重载入、文件读取与等待成本。静态检查和模拟执行无法证明真实模型输出一致或 GPU 加速。
+
 ## v12 逐 token 与整块推理的专家搬运对照
 
 本轮固定草拟宽度和整块验证，在同一批输出上对比 AR 与 Block 的专家权重流量。研究对象限于所选层的 MoE down projection。计数不包含 attention、KV、其他投影或提示词预填充。沿用 v10 的 dllm.cpp 固定提交。stage 补丁新增预取归因，CPU 控制补丁与 v11 相同。构建时只应用一份补丁。

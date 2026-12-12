@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 import report
+import draft_study
 import kv_study
 import verify_study
 
@@ -72,15 +73,24 @@ def metadata(args, runner):
 
 
 def execute(
-    args, directory, width, cpu, profile=None, stage_config=None, kv_mode=None, verify_chunk=None
+    args,
+    directory,
+    width,
+    cpu,
+    profile=None,
+    stage_config=None,
+    kv_mode=None,
+    verify_chunk=None,
+    draft_k=None,
 ):
     directory.mkdir()
+    cpu_control = stage_config is None and (verify_chunk is not None or draft_k is not None)
     command = [
         str(args.runner.resolve()),
         "-m",
         str(args.model.resolve()),
         "-ngl",
-        "0" if kv_mode or (verify_chunk is not None and stage_config is None) else "99",
+        "0" if kv_mode or cpu_control else "99",
         "-c",
         str(args.ctx),
         "-t",
@@ -104,6 +114,8 @@ def execute(
     }
     if verify_chunk is not None:
         settings["CLOVER_VERIFY_CHUNK"] = str(verify_chunk)
+    if draft_k is not None:
+        settings["CLOVER_DRAFT_K"] = str(draft_k)
     if kv_mode:
         command += ["--flash-attn", "on", "--no-kv-offload"]
         settings["CLOVER_KV"] = kv_mode
@@ -119,6 +131,7 @@ def execute(
     )
     env = os.environ.copy()
     for key in (
+        "CLOVER_DRAFT_K",
         "CLOVER_VERIFY_CHUNK",
         "CLOVER_KV",
         "CLOVER_TRACE",
@@ -161,6 +174,16 @@ def run(args):
         if max(args.verify_chunks) >= max(widths):
             raise ValueError("Each verification chunk must split at least one draft width")
     matrix = groups(widths)
+    if args.draft_k:
+        if (
+            len(widths) != 2
+            or args.trace
+            or args.adaptive
+            or args.kv
+            or args.verify_chunks
+            or args.rollback
+        ):
+            raise ValueError("Draft K needs one fixed width, greedy replay and a separate CPU run")
     if args.trace_ar and not args.cpu_trace_only:
         raise ValueError("--trace-ar requires --cpu-trace-only")
     if args.cpu_trace_only:
@@ -175,6 +198,9 @@ def run(args):
         matrix += [("gpu-auto", max(widths), False), ("cpu-auto", max(widths), True)]
     runs = []
     for rep in range(args.repeats):
+        if args.draft_k:
+            runs.extend(draft_study.schedule(widths[1], args.draft_k, rep))
+            continue
         if args.verify_chunks:
             runs.extend(verify_study.schedule(widths, args.verify_chunks, rep))
             continue
@@ -185,6 +211,8 @@ def run(args):
         for name, width, cpu in matrix[shift:] + matrix[:shift]:
             runs.append(dict(name=name, width=width, cpu=cpu, rep=rep, folder=f"{rep:02}-{name}"))
     manifest = dict(kv=args.kv, widths=widths, runs=runs, trace=args.trace, rollback=args.rollback)
+    if args.draft_k:
+        manifest.update(draft_k=args.draft_k, repeats=args.repeats, draft_width=widths[1])
     if args.verify_chunks:
         manifest.update(verify_chunks=args.verify_chunks, repeats=args.repeats)
     if not args.dry_run:
@@ -220,8 +248,11 @@ def run(args):
             entry.get("profile"),
             kv_mode=entry.get("kv_mode"),
             verify_chunk=entry.get("verify_chunk"),
+            draft_k=entry.get("draft_k"),
         )
-    if args.verify_chunks:
+    if args.draft_k:
+        draft_study.summarize(args.out)
+    elif args.verify_chunks:
         verify_study.summarize(args.out)
     elif args.kv:
         kv_study.summarize(args.out)
@@ -233,7 +264,9 @@ def run(args):
 
 def rerun_report(args):
     manifest = json.loads((args.directory / "manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("verify_chunks"):
+    if manifest.get("draft_k"):
+        draft_study.summarize(args.directory)
+    elif manifest.get("verify_chunks"):
         verify_study.summarize(args.directory)
     elif manifest.get("kv"):
         kv_study.summarize(args.directory)
@@ -279,6 +312,7 @@ def main():
         help="CPU: compare segmented verification with full verification and AR",
     )
     p.add_argument("--trace", action="store_true", help="Collect expert routes, exclude timings")
+    draft_study.add_option(p)
     p.add_argument("--trace-ar", action="store_true", help="Include AR in the CPU MoE trace")
     p.add_argument(
         "--cpu-trace-only", action="store_true", help="Collect CPU MoE block routes only"

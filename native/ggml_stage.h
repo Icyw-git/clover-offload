@@ -102,6 +102,8 @@ struct Stats {
     size_t ready = 0, pending = 0;
     size_t first_ready = 0, first_pending = 0;
     size_t draft = 0, verify = 0, replay = 0, ar = 0;
+    size_t draft_loads = 0, verify_loads = 0, replay_loads = 0, ar_loads = 0;
+    size_t draft_routes = 0, target_routes = 0;
     double wait_us = 0;
 };
 
@@ -112,7 +114,7 @@ class Projection {
     int layer;
     Arena storage;
     ggml_tensor *weights;
-    std::map<int, std::unique_ptr<Graph>> graphs;
+    std::map<std::pair<int, int>, std::unique_ptr<Graph>> graphs;
     std::shared_ptr<Transfer> transfer;
     FileStats io;
     ExpertCache cache; // drain before destroying io or CUDA storage
@@ -149,11 +151,10 @@ public:
         io = {};
     }
 
-    void run(ggml_tensor *dst, const Json *table, int budget) {
+    void run(ggml_tensor *dst, const Json *table, int budget, int k = 8) {
         auto *w = dst->src[0];
         auto *x = dst->src[1];
         auto *ids = dst->src[2];
-        constexpr int k = 8;
         require(w->data == base && w->nb[2] == bytes && w->ne[2] == 256,
                 "expert storage changed within a request");
         const int tokens = static_cast<int>(ids->ne[1]);
@@ -175,7 +176,7 @@ public:
             auto *first = routes.data() + start*k;
             const int n = batch_tokens(first, tokens-start, k, 256, static_cast<int>(cache.capacity()));
             require(n > 0, "one token exceeds cache capacity");
-            auto &g = graphs[n];
+            auto &g = graphs[{n, k}];
             if (!g) g = std::make_unique<Graph>(backend, weights, k, n);
             auto begin = Clock::now();
             RoutedBatch batch(cache, layer, first, n*k);
@@ -238,6 +239,10 @@ public:
                 {"bytes_per_expert",bytes},{"weight_cache_bytes",bytes*cache.capacity()}};
         result["phases"] = {{"draft",stats.draft},{"verify",stats.verify},
                             {"replay",stats.replay},{"ar",stats.ar}};
+        result["phase_loads"] = {{"draft",stats.draft_loads},{"verify",stats.verify_loads},
+                                 {"replay",stats.replay_loads},{"ar",stats.ar_loads}};
+        result["draft_routes"] = stats.draft_routes;
+        result["target_routes"] = stats.target_routes;
         if (transfer->file) {
             result["dram_hits"] = io.dram_hits;
             result["file_experts"] = io.file_experts;
@@ -351,15 +356,20 @@ class Session {
             }
             auto &stats = layer.projection->stats;
             const Phase phase = s.control->phase();
+            const auto *table = phase == Phase::Draft && s.budget ? &layer.ranking : nullptr;
+            const auto before = stats.demand;
+            layer.projection->run(dst, table, s.budget, s.control->projection_k());
+            const auto loads = stats.demand - before;
+            const auto routes = ggml_nelements(dst->src[2]);
+            if (phase == Phase::Draft) stats.draft_routes += routes;
+            else stats.target_routes += routes;
             switch (phase) {
-                case Phase::Draft:  ++stats.draft;  break;
-                case Phase::Verify: ++stats.verify; break;
-                case Phase::Replay: ++stats.replay; break;
-                case Phase::AR:     ++stats.ar;     break;
+                case Phase::Draft:  ++stats.draft;  stats.draft_loads += loads;  break;
+                case Phase::Verify: ++stats.verify; stats.verify_loads += loads; break;
+                case Phase::Replay: ++stats.replay; stats.replay_loads += loads; break;
+                case Phase::AR:     ++stats.ar;     stats.ar_loads += loads;     break;
                 default: throw std::logic_error("projection outside a decode phase");
             }
-            const auto *table = phase == Phase::Draft && s.budget ? &layer.ranking : nullptr;
-            layer.projection->run(dst, table, s.budget);
             return 1;
         } catch (const std::exception &e) {
             std::fprintf(stderr, "Clover layer %d failed: %s\n", layer.id, e.what());

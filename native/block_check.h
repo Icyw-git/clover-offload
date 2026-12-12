@@ -32,6 +32,23 @@ constexpr bool block_test() {
 }
 static_assert(block_test(), "speculative prefix and block lifecycle");
 
+constexpr bool draft_k_test() {
+    for (int k = 0; k <= 8; ++k) {
+        BlockState state(0, 0, k);
+        state.draft(0, 8);
+        if (state.projection_k() != (k ? k : 8)) return false;
+        state.verify();
+        if (state.projection_k() != 8) return false;
+        state.accept(1, false);
+        if (state.phase() != Phase::Replay || state.projection_k() != 8) return false;
+        state.commit();
+        state.ar(2);
+        if (state.projection_k() != 8) return false;
+    }
+    return true;
+}
+static_assert(draft_k_test(), "reduced top-k is confined to draft");
+
 // A synthetic greedy verifier selects the proposal until row 'stop'.
 // It can only inspect rows from the most recently decoded chunk.
 constexpr bool check_chunks(int width, int chunk, int stop, bool rollback) {

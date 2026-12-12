@@ -71,11 +71,11 @@ def ranking(events, *, first_tile_slots=None):
     return model.ranking_table()
 
 
-def tiles(ids, slots):
+def tiles(ids, slots, k=8):
     """Yield first-use-ordered expert IDs for each maximal whole-token tile."""
     batch = {}
-    for i in range(0, len(ids), 8):
-        token = ids[i : i + 8]
+    for i in range(0, len(ids), k):
+        token = ids[i : i + k]
         if len(batch) + len(set(token).difference(batch)) > slots:
             yield tuple(batch)
             batch.clear()

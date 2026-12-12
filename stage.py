@@ -10,6 +10,7 @@ import subprocess
 import allocation
 import bench
 import chunk_study
+import draft_study
 import report
 import stage_patch
 import width_study
@@ -88,13 +89,15 @@ def multi_configs(args, trace):
         raise ValueError("Rebuild the v6 runner to export GGUF offsets")
     sizes = {il: layout[str(il)]["bytes_per_expert"] for il in trace}
     plan = allocation.allocate(trace, sizes, args.cache_mib * 2**20)
-    if not args.study and args.budget > min(plan.tuned.values()):
+    if not args.demand_only and args.budget > min(plan.tuned.values()):
         raise ValueError("Prefetch budget exceeds the smallest tuned layer cache")
-    ranking = {} if args.study else {il: allocation.ranking(events) for il, events in trace.items()}
+    ranking = (
+        {} if args.demand_only else {il: allocation.ranking(events) for il, events in trace.items()}
+    )
     configs = {}
     policies = (
         {"demand": plan.tuned}
-        if args.study
+        if args.demand_only
         else {"uniform": plan.uniform, "demand": plan.tuned, "prefetch": plan.tuned}
     )
     for name, slots in policies.items():
@@ -117,7 +120,7 @@ def multi_configs(args, trace):
                 dram_bytes=args.dram_mib * 2**20,
                 read_bytes=args.read_kib * 1024,
             )
-    if args.dram_mib is not None and not args.study:
+    if args.dram_mib is not None and not args.demand_only:
         # Same CUDA path and slots as demand, with the original GGML weight buffer.
         configs["mapped"] = dict(
             layers=configs["demand"]["layers"], cache_bytes=plan.limit, budget=0
@@ -199,11 +202,12 @@ def launch(args):
                 "Chunk study needs --layers, --dram-mib and chunks smaller than --width"
             )
     args.study = args.compare_widths or args.compare_chunks
+    args.demand_only = bool(args.study or args.draft_k)
     if args.dram_mib is not None and (not args.layers or args.dram_mib < 0 or args.read_kib < 0):
         raise ValueError("File staging requires --layers and nonnegative DRAM and read limits")
     if args.layers:
         layers = allocation.selected_layers(args.layers)
-        if not args.cache_mib or args.cache_mib <= 0 or (not args.study and args.budget < 1):
+        if not args.cache_mib or args.cache_mib <= 0 or (not args.demand_only and args.budget < 1):
             raise ValueError("Use positive --cache-mib and positive --budget per layer")
         if args.slots is not None:
             raise ValueError("--layers uses --cache-mib instead of --slots")
@@ -212,7 +216,11 @@ def launch(args):
             raise ValueError("Select --layers for a global cache budget")
         args.layer = 0 if args.layer is None else args.layer
         args.slots = 64 if args.slots is None else args.slots
-        if not (0 <= args.layer < 40 and 8 <= args.slots <= 256 and 0 < args.budget <= args.slots):
+        if not (
+            0 <= args.layer < 40
+            and 8 <= args.slots <= 256
+            and (args.demand_only or 0 < args.budget <= args.slots)
+        ):
             raise ValueError(
                 "Use a Clover layer 0..39, 8..256 slots and a positive budget <= slots"
             )
@@ -247,6 +255,8 @@ def launch(args):
         meta["allocation"] = list(plan.rows())
         if args.dram_mib is not None:
             meta.update(dram_bytes=args.dram_mib * 2**20, read_bytes=args.read_kib * 1024)
+    elif args.draft_k:
+        configs = {"demand": dict(layer=args.layer, slots=args.slots, budget=0)}
     else:
         ranking = allocation.ranking(events[args.layer])
         configs = {
@@ -268,17 +278,23 @@ def launch(args):
         if args.compare_chunks:
             fixed_chunks = {f"fixed-{v}": v for v in args.study}
         groups["adaptive"] = (maximum, "adaptive")
+    elif args.draft_k:
+        groups = {}  # draft_study schedules its own paired AR and full-width controls.
     else:
         groups = {"cpu": (args.width, None), **{name: (args.width, name) for name in configs}}
     for name, config in configs.items():
         write(args.out / f"{name}.json", config)
-    if args.with_ar:
+    if args.with_ar and not args.draft_k:
         groups["ar"] = (0, "demand")
         if args.study:
             write(args.out / "demand.json", dict(configs["fixed"], measure_rounds=False))
     names = list(groups)
     runs = []
-    for rep in range(1 if args.smoke else args.repeats):
+    repeats = 1 if args.smoke else args.repeats
+    for rep in range(repeats):
+        if args.draft_k:
+            runs.extend(draft_study.schedule(args.width, args.draft_k, rep, staged=True))
+            continue
         shift = rep % len(names)
         for name in names[shift:] + names[:shift]:
             width, policy = groups[name]
@@ -296,10 +312,12 @@ def launch(args):
         runs=runs,
         layer=args.layer,
         slots=args.slots,
-        budget=0 if args.study else args.budget,
+        budget=0 if args.demand_only else args.budget,
         calibration=args.calibration,
         trace_source=str(args.routes.resolve()),
     )
+    if args.draft_k:
+        meta.update(draft_k=args.draft_k, repeats=repeats, draft_width=args.width)
     write(args.out / "manifest.json", meta)
     for run in runs:
         policy = run["policy"]
@@ -310,7 +328,8 @@ def launch(args):
             run["width"],
             True,
             stage_config=cfg,
-            verify_chunk=run["verify_chunk"],
+            verify_chunk=run.get("verify_chunk"),
+            draft_k=run.get("draft_k"),
         )
     summarize(args.out)
 
@@ -397,6 +416,8 @@ def layer_results(meta, record, name):
 
 def summarize(root):
     meta = read(root / "manifest.json")
+    if meta.get("draft_k"):
+        return draft_study.summarize(root, layer_results)
     requests = read(root / "requests.json")
     raw, details, by_layer = {}, [], []
     profile = meta.get("width_profile")
@@ -605,6 +626,7 @@ def main():
     r.add_argument("--budget", type=int, default=2)
     r.add_argument("--width", type=int, choices=range(2, 33), metavar="W", default=8)
     policies = r.add_mutually_exclusive_group()
+    draft_study.add_option(policies)
     policies.add_argument(
         "--compare-prefetch",
         action="store_true",

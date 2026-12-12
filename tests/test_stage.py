@@ -45,6 +45,22 @@ def runner(command, env, **kwargs):
                 weight_bytes=1000,
                 bytes_per_expert=100,
             )
+            if "draft_k" in d:
+                k, w, rounds = d["draft_k"], d["width"], d["rounds"]
+                work = d["verification"]
+                ar = 0 if w else 2
+                stat.update(
+                    phases=dict(draft=rounds, verify=rounds, replay=rounds, ar=ar),
+                    calls=3 * rounds + ar,
+                    tiles=3 * rounds + ar,
+                    draft_routes=k * w * rounds,
+                    target_routes=8 * (work["rows"] + work["replay_rows"] + ar),
+                    phase_loads=(
+                        dict(draft=4, verify=5, replay=1, ar=0)
+                        if w
+                        else dict(draft=0, verify=0, replay=0, ar=10)
+                    ),
+                )
             if "layers" in cfg:
                 d["stage"] = {}
                 for row in cfg["layers"]:
@@ -223,6 +239,38 @@ class Stage(unittest.TestCase):
         )
         with patch.object(subprocess, "check_output", return_value=layout):
             self.launch("--layers", "6", "0", "--cache-mib", "2", "--with-ar", *args)
+
+    def test_draft_k_mixed_strides(self):
+        self.multi("--draft-k", "2", "4", "--dram-mib", "1", "--budget", "0")
+        meta = stage.read(self.out / "manifest.json")
+        self.assertEqual({r["policy"] for r in meta["runs"]}, {"demand"})
+        self.assertEqual(stage.read(self.out / "demand.json")["budget"], 0)
+        for run in meta["runs"]:
+            cmd = stage.read(self.out / run["folder"] / "command.json")
+            self.assertEqual(cmd["argv"][cmd["argv"].index("-ngl") + 1], "99")
+            self.assertEqual(int(cmd["env"]["CLOVER_DRAFT_K"]), run["draft_k"])
+        with (self.out / "draft_summary.csv").open() as f:
+            rows = {int(r["draft_k"]): r for r in csv.DictReader(f)}
+        self.assertEqual(set(rows), {0, 2, 4, 8})
+        stride = 32768 + 65536
+        self.assertEqual(float(rows[2]["weight_bytes_per_token"]), 5 * stride)
+        self.assertEqual(float(rows[2]["draft_bytes_per_token"]), 2 * stride)
+        self.assertEqual(float(rows[0]["ar_bytes_per_token"]), 5 * stride)
+        self.assertEqual(float(rows[8]["file_bytes_per_token"]), 3.5 * stride)
+        self.assertEqual(float(rows[2]["acceptance"]), 0)
+        self.assertEqual(rows[2]["valid"], "True")
+
+    def test_draft_k_reject_wrong_routed_shape(self):
+        self.launch("--draft-k", "4")
+        self.change("draft-4", lambda row: row["stage"].update(target_routes=12))
+        with self.assertRaisesRegex(ValueError, "Routed tensor"):
+            stage.summarize(self.out)
+
+    def test_draft_k_reject_inconsistent_loads(self):
+        self.launch("--draft-k", "4")
+        self.change("draft-4", lambda row: row["stage"]["phase_loads"].update(verify=0))
+        with self.assertRaisesRegex(ValueError, "per-phase"):
+            stage.summarize(self.out)
 
     def test_adaptive_on_identical_placements(self):
         self.multi("--dram-mib", "1", "--compare-widths", "4", "8", "16", "32")

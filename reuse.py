@@ -170,17 +170,11 @@ def replay_layers(streams, layers, capacities, budget, calibration):
     return totals
 
 
-def study(
-    root, out, width, layers, capacities, budget, calibration, expert_bytes, block_only=False
-):
+def read_trace(root, width, calibration, block_only=False):
     meta = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     requests = json.loads((root / "requests.json").read_text(encoding="utf-8"))
     if not meta["trace"] or meta["rollback"] or width < 2:
         raise ValueError("Expected a block trace with rollback=0")
-    if not (8 <= min(capacities) <= max(capacities) <= 256 and 0 < budget <= min(capacities)):
-        raise ValueError("Use 8..256 slots and a positive budget fitting every capacity")
-    if expert_bytes < 1:
-        raise ValueError("Use a positive expert stride")
     active = [r for r in requests if r["dataset_index"] >= 0]
     if [r["dataset_index"] for r in active] != list(range(len(active))):
         raise ValueError("Expected consecutive request indices")
@@ -204,6 +198,17 @@ def study(
                 raise ValueError(f"AR and block outputs differ at request {i}")
         streams.append((0, ar_routes))
 
+    return meta, tokens, len(active) - calibration, streams
+
+
+def study(
+    root, out, width, layers, capacities, budget, calibration, expert_bytes, block_only=False
+):
+    if not (8 <= min(capacities) <= max(capacities) <= 256 and 0 < budget <= min(capacities)):
+        raise ValueError("Use 8..256 slots and a positive budget fitting every capacity")
+    if expert_bytes < 1:
+        raise ValueError("Use a positive expert stride")
+    meta, tokens, evaluation, streams = read_trace(root, width, calibration, block_only)
     capacities = sorted(set(capacities))
     totals = replay_layers(streams, layers, capacities, budget, calibration)
     by_layer, summary, merged = [], [], {}
@@ -242,7 +247,7 @@ def study(
         capacities=capacities,
         budget=budget,
         calibration=calibration,
-        evaluation=len(active) - calibration,
+        evaluation=evaluation,
         expert_bytes=expert_bytes,
         paired_ar=not block_only,
         timing=False,
