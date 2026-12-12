@@ -3,6 +3,7 @@
 // Experimental standalone-runner adapter. Selected CPU MoE down projections,
 // one CUDA device. GGML performs the quantized matmul unchanged.
 #include "routed_batch.h"
+#include "offload_policy.h"
 #include "file_cache.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -202,6 +203,15 @@ public:
         }
     }
 
+    // Only sampled after a demand-only step, when every copy fence has completed.
+    void accumulate(Traffic &t) const {
+        t.access += stats.distinct * bytes;
+        t.device += stats.demand * bytes;
+        t.file += io.file_bytes;
+        t.wait_us += stats.wait_us;
+        t.read_us += io.read_us;
+    }
+
     Json finish() {
         auto begin = Clock::now();
         cache.drain();
@@ -266,6 +276,18 @@ class Session {
     bool decoding = false;
     bool multi = false;
 
+    struct Sample {
+        int width;
+        double elapsed_us;
+        Traffic traffic;
+    };
+    bool measuring = false;
+    std::vector<OffloadCost> costs;
+    OffloadFeedback feedback;
+    std::vector<Sample> samples;
+    Traffic previous;
+    Clock::time_point start;
+
     // All CPU workers take the same branch. Only the leader accesses mutable state.
     static int hook(int ith, ggml_tensor *dst) noexcept {
         auto &s = *active;
@@ -302,6 +324,19 @@ public:
         Json cfg = Json::parse(in);
         budget = cfg.at("budget").get<int>();
         multi = cfg.contains("layers");
+        measuring = cfg.value("measure_rounds", false);
+        if (measuring) {
+            require(cfg.contains("file") && budget == 0, "width study needs demand-only file staging");
+            if (cfg.contains("width_profile")) {
+                for (const auto &c : cfg.at("width_profile")) {
+                    costs.push_back({c.at("width").get<int>(), c.at("continuation").get<double>(),
+                        c.at("core_us").get<double>(), c.at("access_bytes").get<double>(),
+                        c.at("gpu_miss").get<double>(), c.at("host_miss").get<double>(),
+                        c.at("copy_us_per_byte").get<double>(), c.at("read_us_per_byte").get<double>()});
+                }
+                require(!costs.empty(), "empty adaptive profile");
+            }
+        }
         size_t remaining = multi ? cfg.at("cache_bytes").get<size_t>() : 0;
         size_t largest = 0;
         auto add = [&](const Json &row) {
@@ -352,12 +387,48 @@ public:
         for (auto &[_, layer] : active->layers)
             if (layer.projection) layer.projection->reset();
         if (active->lane && active->lane->file) active->lane->file->reset();
+        active->feedback = {};
+        active->samples.clear();
+        active->previous = {};
     }
     static void begin_round(bool speculative) {
         if (!active) return;
         for (auto &[_, layer] : active->layers) layer.draft = speculative;
         active->decoding = true;
     }
+    static int step_width(int maximum, int remaining) {
+        if (!active || !active->measuring) return maximum;
+        auto &s = *active;
+        const int width = s.costs.empty() ? maximum : s.feedback.choose(s.costs, maximum, remaining);
+        s.start = Clock::now();
+        return width;
+    }
+
+    static void end_step(int width, int accepted) {
+        if (!active || !active->measuring) return;
+        auto &s = *active;
+        const double elapsed = std::chrono::duration<double,std::micro>(Clock::now()-s.start).count();
+        Traffic total;
+        for (const auto &[_, layer] : s.layers)
+            if (layer.projection) layer.projection->accumulate(total);
+        const Traffic step = total - s.previous;
+        s.previous = total;
+        s.samples.push_back({width, elapsed, step});
+        s.feedback.observe(width, accepted, step);
+    }
+
+    static Json round_log() {
+        if (!active || !active->measuring) return nullptr;
+        Json rows = Json::array();
+        for (const auto &sample : active->samples) {
+            const auto &t = sample.traffic;
+            rows.push_back({{"width", sample.width}, {"elapsed_us", sample.elapsed_us},
+                {"access_bytes", t.access}, {"device_bytes", t.device}, {"file_bytes", t.file},
+                {"wait_us", t.wait_us}, {"read_us", t.read_us}});
+        }
+        return rows;
+    }
+
     static Json finish_request() {
         if (!active) return nullptr;
         active->decoding = false;

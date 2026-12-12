@@ -25,11 +25,12 @@ def instrument(source):
     ]
     lines = source.splitlines(keepends=True)
     for anchor, before, after in edits:
-        matches = [i for i, line in enumerate(lines) if line.lstrip().startswith(anchor)]
+        pattern = re.compile(r"[ \t]+".join(re.escape(part) for part in anchor.split()))
+        matches = [i for i, line in enumerate(lines) if pattern.match(line.lstrip())]
         if len(matches) != 1:
             raise ValueError(f"Unexpected runner revision, missing or ambiguous anchor: {anchor}")
         i = matches[0]
-        lines[i] = lines[i].replace(anchor, before + anchor + after)
+        lines[i] = pattern.sub(lambda m: before + m.group() + after, lines[i], count=1)
     return "".join(lines)
 
 

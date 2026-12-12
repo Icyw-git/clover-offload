@@ -48,12 +48,17 @@ struct Feedback {
         trials = 0.8 * trials + accepted + (accepted < width - 1 ? 1 : 0);
     }
 
-    constexpr double cost(const WidthCost &row, double transfer_us, int remaining) const {
-        const double p = (8 * row.continuation + successes) / (8 + trials);
+    constexpr double expected_tokens(int width, double continuation, int remaining) const {
+        const double p = (8 * continuation + successes) / (8 + trials);
         double yield = 1.0;
-        for (int j = 1; j < std::min(remaining, row.width); ++j) yield = 1 + p * yield;
+        for (int j = 1; j < std::min(remaining, width); ++j) yield = 1 + p * yield;
+        return yield;
+    }
+
+    constexpr double cost(const WidthCost &row, double transfer_us, int remaining) const {
         const double copy = row.accesses * (1 - row.hit_rate) * transfer_us;
-        return (row.compute_us + std::max(0.0, copy - row.hidden_us)) / yield;
+        return (row.compute_us + std::max(0.0, copy - row.hidden_us)) /
+               expected_tokens(row.width, row.continuation, remaining);
     }
 };
 

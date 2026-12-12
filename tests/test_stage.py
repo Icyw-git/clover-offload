@@ -32,7 +32,7 @@ def runner(command, env, **kwargs):
                 prefetch_ready=issued,
                 prefetch_pending=0,
                 prefetch_unused=0,
-                slot_wait_us=10,
+                slot_wait_us=100,
                 drain_us=2,
                 weight_bytes=1000,
                 bytes_per_expert=100,
@@ -57,6 +57,21 @@ def runner(command, env, **kwargs):
                             dram_hits=hits,
                             read_us=50,
                         )
+                if cfg.get("measure_rounds"):
+                    chosen = 4 if "width_profile" in cfg else d["width"]
+                    total = sum(layer["bytes_per_expert"] for layer in cfg["layers"])
+                    d["drafted"] = chosen - 1
+                    d["stage_rounds"] = [
+                        dict(
+                            width=chosen,
+                            elapsed_us=1000 * chosen,
+                            access_bytes=24 * total,
+                            device_bytes=10 * total,
+                            file_bytes=sum(layer["file_bytes"] for layer in d["stage"].values()),
+                            wait_us=100 * len(cfg["layers"]),
+                            read_us=50 * len(cfg["layers"]),
+                        )
+                    ]
             else:
                 d["stage"] = dict(stat, weight_cache_bytes=100 * cfg["slots"])
         path.write_text("".join(json.dumps(d) + "\n" for d in rows))
@@ -162,6 +177,45 @@ class Stage(unittest.TestCase):
         )
         with patch.object(subprocess, "check_output", return_value=layout):
             self.launch("--layers", "6", "0", "--cache-mib", "2", "--with-ar", *args)
+
+    def test_adaptive_on_identical_placements(self):
+        self.multi("--dram-mib", "1", "--compare-widths", "4", "8", "16", "32")
+        fixed = stage.read(self.out / "fixed.json")
+        adaptive = stage.read(self.out / "adaptive.json")
+        self.assertEqual([c["width"] for c in adaptive.pop("width_profile")], [4, 8, 16, 32])
+        self.assertEqual(fixed, adaptive)
+        self.assertEqual(fixed["budget"], 0)
+        for folder, expected in ((self.out / "calibration", {0, 1}), (self.out, {2, 3})):
+            ids = {r["dataset_index"] for r in stage.read(folder / "requests.json")}
+            self.assertEqual({i for i in ids if i >= 0}, expected)
+        with (self.out / "width_decisions.csv").open() as f:
+            records = list(csv.DictReader(f))
+        self.assertEqual(len(records), 10)
+        self.assertEqual({r["width"] for r in records if r["group"] == "adaptive"}, {"4"})
+        with (self.out / "stage_comparison.csv").open() as f:
+            pairs = list(csv.DictReader(f))
+        self.assertEqual(len(pairs), 5)
+        self.assertTrue(all(r["candidate"] == "adaptive" for r in pairs))
+        self.change("adaptive", lambda d: d.update(tokens=[7, 8, 0]))
+        with self.assertRaises(SystemExit):
+            stage.summarize(self.out)
+
+    def test_reject_wrong_decision(self):
+        self.multi("--dram-mib", "1", "--compare-widths", "4", "8")
+
+        def alter(d):
+            d["stage_rounds"][0]["width"] = 8
+            d["drafted"] = 7
+
+        self.change("adaptive", alter)
+        with self.assertRaisesRegex(ValueError, "Unexpected decision"):
+            stage.summarize(self.out)
+
+    def test_round_counters_are_cross_checked(self):
+        self.multi("--dram-mib", "1", "--compare-widths", "4", "8")
+        self.change("fixed-4", lambda d: d["stage_rounds"][0].update(file_bytes=1))
+        with self.assertRaisesRegex(ValueError, "totals differ"):
+            stage.summarize(self.out)
 
     def test_multi_budget_and_pairs(self):
         self.multi()
@@ -309,11 +363,15 @@ std::ofstream results;
 llama_memory_clear(llama_get_memory(ctx), true);
 if (common_self_decode(ctx, { pending }, pos)) {}
 const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties);
+drafted += width - 1;
 { "accepted_lengths",    accepted_lengths },
 """
         code = stage_patch.patch_runner(source)
         self.assertEqual(code.count("begin_round"), 2)
         self.assertIn("finish_request()", code)
+        self.assertIn("step_opt, &penalties", code)
+        self.assertIn("drafted += step_opt.width", code)
+        self.assertIn("end_step(step_opt.width, n)", code)
         self.assertIn("params.no_op_offload = true;", code)
         self.assertIn("params.no_extra_bufts = true;", code)
         self.assertIn("--clover-check", code)

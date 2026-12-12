@@ -1,5 +1,57 @@
 # Clover 单卡推理实验
 
+## v7 在 dllm.cpp 的同一条推理路径上比较块宽
+
+### 平台复用范围
+
+本项目提供 [DiffuSpace/dllm.cpp](https://github.com/DiffuSpace/dllm.cpp) 的源码补丁、实验调度和分析脚本，包内不附模型或上游仓库。目标程序是 llama-speculative-self。当前没有直接依赖 Diffulex 或 DeepInfer，也没有移植完整的 Diffulex 状态机。这里沿用上游的 masked-block 自推测解码。独立 MBD 算法、KV 预取和全模型卸载尚未实现。
+
+| 位置 | 上游保留的功能 | 本项目改动 |
+|---|---|---|
+| examples/speculative-self/speculative-self.cpp | 加载模型、预填充、发出 token、维护位置和结束条件 | 每轮复制 opt 并设置 step_opt.width，调用原 common_self_spec_step 后按实际宽度记录反馈 |
+| common 自推测实现 | 草稿生成、验证、接受、提交和必要的重放 | 保留原调用，不改接受规则 |
+| ggml/src/ggml-cpu/ggml-cpu.c | 原 CPU 算子分发 | 在 MUL_MAT_ID 前判断是否命中目标层，其他情况走原算子 |
+| GGML CUDA 后端 | 量化矩阵乘和图执行 | 选中层的专家下投影使用缓存槽位与重映射后的 ID |
+| Python | 调用上游程序 | 准备输入、独立校准、生成配置、核对结果。v6 的文件回放不运行语言模型 |
+
+### 无 GPU 检查补丁
+
+在项目根目录运行。前两条只需 Python 3.11+。其余命令需要已有的本地 dllm.cpp Git 仓库，将 UPSTREAM 设为仓库路径。audit 读取 HEAD 的已提交源码，跳过工作区内尚未提交的改动。prepare-only 输出受影响的文件、补丁和提交号，不修改原仓库。git apply --check 应指向同一提交且未打补丁的工作区。
+
+```bash
+python -B -m unittest discover -s tests
+python deploy.py plan --stage-trace 8 --smoke
+UPSTREAM=/path/to/dllm.cpp
+python stage.py audit --source "$UPSTREAM"
+python stage.py build --prepare-only --source "$UPSTREAM" --checkout runs/preview-v7
+git -C "$UPSTREAM" apply --check "$PWD/runs/preview-v7/dllm-stage.patch"
+```
+
+兼容性检查会试装路由采集、原 v3 动态策略和当前搬运补丁，分别验证插入点。检查通过仅说明源码位置匹配。预览目录只包含改动文件，实际编译请使用新的独立目录。自动构建会安装补丁，无需手工重复应用。
+
+### Linux GPU 上的最小对照
+
+环境依赖和自备权重方法见 v3。已有对应提交、模型与宽度的 v3 路由时可直接复用。首次短跑示例如下。--fetch 允许下载模型。离线环境可将 --fetch 换成 --model，并传入 --source、--requests 指向本地文件。自备模型也须在 stage.py run 传入相同的 --model。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+python deploy.py all --stage-trace 8 --fetch --smoke --out runs/v7-inputs
+python stage.py build --source build-clover/trace --checkout build-clover/stage-v7
+python stage.py run --checkout build-clover/stage-v7 --routes runs/v7-inputs/routes \
+    --layers 0 1 --cache-mib 128 --dram-mib 256 --read-kib 4096 \
+    --width 8 --compare-widths 4 8 16 32 --with-ar --smoke --out runs/check-v7
+python stage.py report runs/check-v7
+```
+
+--stage-trace 8 只采一次 CPU MoE 放置下的块路由，模型的其他部分仍使用 GPU。--width 8 指定分配专家槽位所用的路由。--compare-widths 指定真正参加校准和计时的候选块宽。所有组共用同一份分配和 GGUF 文件路径。v7 宽度实验关闭草稿预取，避免异步在途读取干扰单轮计费。需要评测预取时使用 v6 的固定宽度命令。
+
+1. 取前 6 条校准请求，逐个候选宽度调用同一份带搬运补丁的程序。按真实轮次统计接受前缀、完整耗时、槽位等待、文件读取、权重访问与传输字节。校准组之间输出 token 不一致时停止。其余请求用于评测，校准和评测均独立预热。
+2. 每轮以预计耗时除以预计可提交 token 数选宽。计算项从整轮耗时扣除槽位等待。文件读取已经包含在等待内，因此每字节搬运代价由等待时间减去文件读取时间得到，包含调度和内存中转开销。按字节估算 GPU 及 DRAM 未命中率。接受长度只统计已接受前缀和第一次拒绝，估计产出时考虑剩余生成长度。
+3. 复用 v3 的接受率反馈。最近观测按 0.8 衰减，搬运各项分别保留 4 份校准先验，接受率保留 8 份先验。每条请求重置。Python 使用之前轮次的记录重新计算下一轮决策，并与 C++ 结果核对。逐轮字节数和等待时间还会与逐层汇总交叉检查。
+4. 读 width_summary.csv 的 speedup_vs_best，超过 1 表示动态策略在相同输出下快于留出集上最快的固定宽度。固定组有任一无效就留空。width_changes 统计请求内切换次数。width_decisions.csv 保留每轮实际选择，stage_comparison.csv 列出各组相对动态组的结果。跨宽度允许接受长度不同，输出 token 必须相同。带 AR 的六组正式实验应重新采集完整输入，移除两处 --smoke，指定 --repeats 6，并使用新的输出目录。
+
+当前验证包括本机 Python 测试、上游运行器源码和 CPU 分发语句的插入点检查、临时仓库补丁校验，以及使用 GGML/GGUF 头文件和 CUDA 接口声明替身的 C++ 静态检查。没有在完整上游仓库完成原生构建、真实模型运行或 GPU 性能评测。以下各版中的合成表格不能作为 v7 的性能数据。
+
 ## v6 文件读取、DRAM 缓存与 GPU 专家槽位
 
 这一版研究同一组 top-8 路由在不同调度粒度下需要读取多少权重。提供可在无 GPU 机器运行的文件回放，以及接入 dllm.cpp 的实验性 C++ 路径。后者仍只接管选中层解码期的专家下投影。

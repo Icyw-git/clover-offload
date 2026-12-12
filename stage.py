@@ -11,6 +11,7 @@ import allocation
 import bench
 import report
 import stage_patch
+import width_study
 
 
 def read(path):
@@ -31,8 +32,14 @@ def build(args):
     root = args.checkout.resolve()
     if not args.plan and root.exists():
         raise FileExistsError("Choose a fresh --checkout to protect local edits")
+    if args.prepare_only:
+        print("Exporting changed files and dllm-stage.patch from", args.source, "to", root)
+        if not args.plan:
+            stage_patch.preview(args.source.resolve(), root)
+        return
     call("git", "clone", "--no-hardlinks", args.source.resolve(), root)
     if not args.plan:
+        stage_patch.audit(root)
         stage_patch.install(root)
     call(
         "cmake",
@@ -73,15 +80,20 @@ def multi_configs(args, trace):
         raise ValueError("Rebuild the v6 runner to export GGUF offsets")
     sizes = {il: layout[str(il)]["bytes_per_expert"] for il in trace}
     plan = allocation.allocate(trace, sizes, args.cache_mib * 2**20)
-    if args.budget > min(plan.tuned.values()):
+    if not args.compare_widths and args.budget > min(plan.tuned.values()):
         raise ValueError("Prefetch budget exceeds the smallest tuned layer cache")
-    ranking = {il: allocation.ranking(events) for il, events in trace.items()}
+    ranking = (
+        {}
+        if args.compare_widths
+        else {il: allocation.ranking(events) for il, events in trace.items()}
+    )
     configs = {}
-    for name, slots in [
-        ("uniform", plan.uniform),
-        ("demand", plan.tuned),
-        ("prefetch", plan.tuned),
-    ]:
+    policies = (
+        {"demand": plan.tuned}
+        if args.compare_widths
+        else {"uniform": plan.uniform, "demand": plan.tuned, "prefetch": plan.tuned}
+    )
+    for name, slots in policies.items():
         rows = [
             dict(
                 layer=il,
@@ -101,7 +113,7 @@ def multi_configs(args, trace):
                 dram_bytes=args.dram_mib * 2**20,
                 read_bytes=args.read_kib * 1024,
             )
-    if args.dram_mib is not None:
+    if args.dram_mib is not None and not args.compare_widths:
         # Same CUDA path and slots as demand, with the original GGML weight buffer.
         configs["mapped"] = dict(
             layers=configs["demand"]["layers"], cache_bytes=plan.limit, budget=0
@@ -109,12 +121,56 @@ def multi_configs(args, trace):
     return configs, plan
 
 
+def warmup(rows, count):
+    return [dict(rows[i % len(rows)], dataset_index=-i - 1) for i in range(count)]
+
+
+def calibrate_widths(args, meta, demand, train):
+    """Use the real staged runner, identical slot allocation and disjoint requests."""
+    root = args.out / "calibration"
+    root.mkdir()
+    requests = warmup(train, args.warmup) + train
+    write(root / "requests.json", requests)
+    fixed = dict(demand, measure_rounds=True)
+    path = args.out / "fixed.json"
+    write(path, fixed)
+    calibration = argparse.Namespace(**vars(args))
+    calibration.out = root
+    limits = {r["dataset_index"]: r["request"]["max_tokens"] for r in train}
+    profile = []
+    reference = None
+    for w in args.compare_widths:
+        run = dict(name=f"fixed-{w}", width=w, folder=f"fixed-{w}")
+        bench.execute(calibration, root / run["folder"], w, True, stage_config=path)
+        tokens, samples = [], []
+        for rec in report.results(root, run, requests, 0):
+            layers = layer_results(meta, rec, run["name"])
+            samples.extend(width_study.verified_rounds(rec, layers, limits[rec["dataset_index"]]))
+            tokens.append(rec["tokens"])
+        if reference is not None and tokens != reference:
+            raise ValueError(f"Calibration tokens changed at width {w}")
+        reference = tokens
+        profile.append(width_study.fit(w, samples))
+    meta["width_profile"] = profile
+    report.write_csv(root / "width_profile.csv", profile)
+    return {"fixed": fixed, "adaptive": dict(fixed, width_profile=profile)}
+
+
 def launch(args):
+    if args.compare_widths is not None:
+        args.compare_widths = sorted(set(args.compare_widths))
+        if not args.layers or args.dram_mib is None or len(args.compare_widths) < 2:
+            raise ValueError("Width study needs --layers, --dram-mib and two or more widths")
+
     if args.dram_mib is not None and (not args.layers or args.dram_mib < 0 or args.read_kib < 0):
         raise ValueError("File staging requires --layers and nonnegative DRAM and read limits")
     if args.layers:
         layers = allocation.selected_layers(args.layers)
-        if not args.cache_mib or args.cache_mib <= 0 or args.budget < 1:
+        if (
+            not args.cache_mib
+            or args.cache_mib <= 0
+            or (not args.compare_widths and args.budget < 1)
+        ):
             raise ValueError("Use positive --cache-mib and positive --budget per layer")
         if args.slots is not None:
             raise ValueError("--layers uses --cache-mib instead of --slots")
@@ -140,14 +196,18 @@ def launch(args):
     meta = bench.metadata(args, args.runner)
     if trace["model_sha256"] != meta["model_sha256"] or trace["commit"] != meta["commit"]:
         raise ValueError("Use the same GGUF and dllm.cpp commit as the trace")
+    train = []
+    if args.compare_widths:
+        train = [r for r in read(args.requests) if 0 <= r["dataset_index"] < args.calibration]
     if args.smoke:
         test = test[:3]
-        for r in test:
+        for r in train + test:
             r["request"]["max_tokens"] = min(32, r["request"]["max_tokens"])
-    for r in test:
-        if len(r["tokens"]) + r["request"]["max_tokens"] + args.width - 2 > args.ctx:
+    maximum = max(args.compare_widths or [args.width])
+    for r in train + test:
+        if len(r["tokens"]) + r["request"]["max_tokens"] + maximum - 2 > args.ctx:
             raise ValueError("Increase --ctx to avoid AR fallback near the context boundary")
-    warm = [dict(test[i % len(test)], dataset_index=-i - 1) for i in range(args.warmup)]
+    warm = warmup(test, args.warmup)
     if args.layers:
         configs, plan = multi_configs(args, events)
         meta["cache_bytes"] = plan.limit
@@ -164,29 +224,39 @@ def launch(args):
     write(args.out / "requests.json", warm + test)
     if args.layers:
         report.write_csv(args.out / "allocation.csv", meta["allocation"])
+    if args.compare_widths:
+        configs = calibrate_widths(args, meta, configs["demand"], train)
+        groups = {f"fixed-{w}": (w, "fixed") for w in args.compare_widths}
+        groups["adaptive"] = (maximum, "adaptive")
+    else:
+        groups = {"cpu": (args.width, None), **{name: (args.width, name) for name in configs}}
     for name, config in configs.items():
         write(args.out / f"{name}.json", config)
-    names = ["cpu", *configs]
     if args.with_ar:
-        names.append("ar")
+        groups["ar"] = (0, "demand")
+        if args.compare_widths:
+            write(args.out / "demand.json", dict(configs["fixed"], measure_rounds=False))
+    names = list(groups)
     runs = []
     for rep in range(1 if args.smoke else args.repeats):
         shift = rep % len(names)
         for name in names[shift:] + names[:shift]:
-            width = 0 if name == "ar" else args.width
-            runs.append(dict(rep=rep, name=name, width=width, folder=f"{rep:02}-{name}"))
+            width, policy = groups[name]
+            runs.append(
+                dict(rep=rep, name=name, width=width, policy=policy, folder=f"{rep:02}-{name}")
+            )
     meta.update(
         runs=runs,
         layer=args.layer,
         slots=args.slots,
-        budget=args.budget,
+        budget=0 if args.compare_widths else args.budget,
         calibration=args.calibration,
         trace_source=str(args.routes.resolve()),
     )
     write(args.out / "manifest.json", meta)
     for run in runs:
-        policy = "demand" if run["name"] == "ar" else run["name"]
-        cfg = None if policy == "cpu" else args.out / (policy + ".json")
+        policy = run["policy"]
+        cfg = args.out / (policy + ".json") if policy else None
         bench.execute(args, args.out / run["folder"], run["width"], True, stage_config=cfg)
     summarize(args.out)
 
@@ -200,7 +270,12 @@ def validate(record, name, slots, data):
     if name == "ar":
         expected = len(record["tokens"]) - 1
     else:
-        expected = 2 * len(lengths) + sum(n + 1 < record["width"] for n in lengths)
+        widths = (
+            [s["width"] for s in record.get("stage_rounds") or []]
+            if name == "adaptive"
+            else [record["width"]] * len(lengths)
+        )
+        expected = 2 * len(lengths) + sum(n + 1 < w for n, w in zip(lengths, widths, strict=True))
     if not expected and data is None:
         return {}
     if not data or data["calls"] != expected or data["tiles"] < expected:
@@ -271,6 +346,9 @@ def summarize(root):
     meta = read(root / "manifest.json")
     requests = read(root / "requests.json")
     raw, details, by_layer = {}, [], []
+    profile = meta.get("width_profile")
+    limits = {r["dataset_index"]: r["request"]["max_tokens"] for r in requests} if profile else {}
+    decisions = []
     load_counts = {}
     file_metrics = FILE_METRICS if "dram_bytes" in meta else ()
     totals = defaultdict(lambda: defaultdict(float))
@@ -281,6 +359,12 @@ def summarize(root):
             idx = d["dataset_index"]
             key = run["rep"], idx
             raw[name, key] = (d["tokens"], d["accepted_lengths"])
+            if profile and name != "ar":
+                steps = width_study.verified_rounds(
+                    d, stats, limits[idx], profile if name == "adaptive" else None
+                )
+                for rnd, step in enumerate(steps):
+                    decisions.append(dict(group=name, rep=run["rep"], index=idx, round=rnd, **step))
             if name in ("mapped", "demand"):
                 load_counts[name, key] = {il: stat["demand"] for il, stat in stats.items() if stat}
             decoded = len(d["tokens"]) - 1
@@ -351,9 +435,14 @@ def summarize(root):
         pairs.append(("mapped", "demand"))
     if "ar" in totals:
         pairs.append(("ar", "demand"))
+    if profile:
+        keys = [key for name, key in raw if name == "adaptive"]
+        pairs = [(name, "adaptive") for name in totals if name != "adaptive"]
+        if decisions:
+            report.write_csv(root / "width_decisions.csv", decisions)
     for base, candidate in pairs:
         # AR has no accepted-length sequence. Only compare its emitted tokens.
-        fields = 1 if base == "ar" else 2
+        fields = 1 if profile or base == "ar" else 2
         mismatch = [k for k in keys if raw[base, k][:fields] != raw[candidate, k][:fields]]
         a, b = totals[base], totals[candidate]
         load_mismatches = (
@@ -384,6 +473,8 @@ def summarize(root):
             )
         )
     report.write_csv(root / "stage_comparison.csv", comparisons)
+    if profile:
+        report.write_csv(root / "width_summary.csv", [width_study.summary(comparisons, decisions)])
     print((root / "stage_comparison.csv").read_text(encoding="utf-8"))
     if not all(r["valid"] for r in comparisons):
         raise SystemExit(
@@ -394,11 +485,21 @@ def summarize(root):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(required=True)
+    a = sub.add_parser(
+        "audit", help="Check all patch locations on the upstream Git commit without compiling"
+    )
+    a.add_argument("--source", type=Path, default=Path("build-clover/trace"))
+    a.set_defaults(func=lambda args: stage_patch.audit(args.source))
     b = sub.add_parser("build")
     b.add_argument("--source", type=Path, default=Path("build-clover/trace"))
     b.add_argument("--checkout", type=Path, default=Path("build-clover/stage"))
     b.add_argument("--jobs", type=int, default=8)
     b.add_argument("--plan", action="store_true")
+    b.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Export just the modified files and a patch without CMake or CUDA",
+    )
     b.set_defaults(func=build)
     r = sub.add_parser("run")
     r.add_argument("--routes", type=Path, required=True)
@@ -421,6 +522,14 @@ def main():
     r.add_argument("--slots", type=int)
     r.add_argument("--budget", type=int, default=2)
     r.add_argument("--width", type=int, default=8)
+    r.add_argument(
+        "--compare-widths",
+        type=int,
+        nargs="+",
+        choices=range(2, 33),
+        metavar="W",
+        help="Calibrate and time fixed and adaptive widths on demand-only staged weights",
+    )
     r.add_argument("--calibration", type=int, default=6)
     r.add_argument("--repeats", type=int, default=3)
     r.add_argument("--warmup", type=int, default=1)

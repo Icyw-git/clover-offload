@@ -64,6 +64,20 @@ class Adaptive(unittest.TestCase):
         ), patch.object(subprocess, "run", side_effect=runner):
             bench.main()
 
+    def test_targeted_trace(self):
+        traces = self.base / "routes"
+        self.bench(self.inputs, traces, "--trace", "--cpu-trace-only")
+        runs = json.loads((traces / "manifest.json").read_text())["runs"]
+        self.assertEqual([r["name"] for r in runs], ["cpu-4", "cpu-8"])
+        plan = io.StringIO()
+        with patch.object(sys, "argv", ["deploy", "plan", "--stage-trace", "8"]), redirect_stdout(
+            plan
+        ):
+            deploy.main()
+        self.assertIn("--cpu-trace-only", plan.getvalue())
+        self.assertNotIn("--adaptive", plan.getvalue())
+        self.assertNotIn("widths.py", plan.getvalue())
+
     def test_profile_to_heldout_report(self):
         traces = self.base / "routes"
         self.bench(self.inputs, traces, "--trace")

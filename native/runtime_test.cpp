@@ -3,6 +3,7 @@
 #include <sstream>
 #include "routed_batch.h"
 #include "width_policy.h"
+#include "offload_policy.h"
 
 #include <array>
 #include <atomic>
@@ -10,6 +11,21 @@
 #include <string>
 
 using namespace clover;
+
+constexpr bool offload_test() {
+    constexpr OffloadCost narrow{4,.95,100,1000,.5,.5,.01,.01};
+    constexpr OffloadCost wide{16,.95,150,4000,.5,.5,.01,.01};
+    OffloadFeedback h;
+    if (h.cost(wide, 64) >= h.cost(narrow, 64)) return false;
+    if (h.cost(wide, 1) <= h.cost(narrow, 1)) return false;
+    // Full acceptance, but now every byte needs a slow file read.
+    h.observe(16, 15, {4000,4000,4000,40040,40000});
+    if (h.cost(wide, 64) <= h.cost(narrow, 64)) return false;
+    h = {};
+    for (int i=0; i<8; ++i) h.observe(16, 0, {4000,0,0,0,0});
+    return h.cost(wide,64) > h.cost(narrow,64);
+}
+static_assert(offload_test(), "offload-sensitive width decision");
 
 constexpr bool score_test() {
     constexpr WidthCost small{4,100,10,0.9,0,0.9}, large{16,150,60,0.8,0,0.9};

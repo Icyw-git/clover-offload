@@ -1,8 +1,12 @@
 """Install a single CPU dispatch hook into a separate static dllm.cpp checkout."""
 
+from difflib import unified_diff
 from pathlib import Path
 import re
 import shutil
+import subprocess
+
+import instrument
 
 
 API = """struct ggml_tensor;
@@ -71,17 +75,78 @@ def patch_runner(source):
             r"\1clover::stage::Session::begin_round(false);\n\g<0>",
         ),
         (
-            r"^([ \t]*)const auto round = common_self_spec_step\(",
-            r"\1clover::stage::Session::begin_round(true);\n\g<0>",
+            r"^([ \t]*)const auto round = common_self_spec_step\(ctx, pos, pending, opt, &penalties\);",
+            r"\1clover::stage::Session::begin_round(true);\n"
+            r"\1auto step_opt = opt;\n"
+            r"\1step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()));\n"
+            r"\1const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties);",
+        ),
+        (
+            r"^([ \t]*)drafted\s*\+=\s*width\s*-\s*1;",
+            r"\1clover::stage::Session::end_step(step_opt.width, n);\n\1drafted += step_opt.width - 1;",
         ),
         (
             r'^([ \t]*)\{\s*"accepted_lengths"\s*,\s*accepted_lengths\s*\},',
+            r'\1{ "stage_rounds", clover::stage::Session::round_log() },\n'
             r'\1{ "stage", clover::stage::Session::finish_request() },\n\g<0>',
         ),
     ]
     for pattern, replacement in edits:
         source = once(source, pattern, replacement)
     return '#include "stage_check.h"\n' + source
+
+
+def audit(checkout):
+    """Check committed upstream source, even if its working tree is instrumented."""
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), *args], text=True, encoding="utf-8"
+        )
+
+    commit = git("rev-parse", "HEAD").strip()
+    runner = git("show", commit + ":examples/speculative-self/speculative-self.cpp")
+    cpu = git("show", commit + ":ggml/src/ggml-cpu/ggml-cpu.c")
+    check_hooks(runner, cpu)
+    print(f"{commit}  trace, adaptive, staged runner and CPU dispatch anchors matched")
+    return commit
+
+
+def preview(source, root):
+    """Export only affected files and an apply-ready patch without touching the checkout."""
+    commit = audit(source)
+    before = {}
+    for path in (
+        "examples/speculative-self/speculative-self.cpp",
+        "examples/speculative-self/CMakeLists.txt",
+        "ggml/src/ggml-cpu/ggml-cpu.c",
+    ):
+        data = subprocess.check_output(["git", "-C", str(source), "show", f"{commit}:{path}"])
+        before[path] = data.decode("utf-8").splitlines(keepends=True)
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    install(root)
+    diff = []
+    for target in sorted(root.rglob("*")):
+        if not target.is_file():
+            continue
+        path = target.relative_to(root).as_posix()
+        old = "a/" + path if path in before else "/dev/null"
+        after = target.read_text(encoding="utf-8").splitlines(keepends=True)
+        for line in unified_diff(before.get(path, []), after, old, "b/" + path):
+            diff.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    (root / "dllm-stage.patch").write_text("".join(diff), encoding="utf-8", newline="\n")
+    (root / "revision.txt").write_text(commit + "\n", encoding="ascii")
+
+
+def check_hooks(runner, cpu):
+    """Source compatibility only. The upstream decoder and CPU fallback must survive."""
+    for edit in (instrument.instrument, instrument.adaptive, patch_runner):
+        result = edit(runner)
+        if result.count("common_self_spec_step(") != 1 or "common_init_from_params(" not in result:
+            raise ValueError(f"{edit.__name__}: unexpected dllm.cpp inference entry points")
+    patch_cpu(cpu)
 
 
 def install(checkout):
@@ -101,6 +166,8 @@ set_property(TARGET llama-speculative-self APPEND PROPERTY LINK_LIBRARIES CUDA::
     )
     for header in (
         "expert_cache.h",
+        "width_policy.h",
+        "offload_policy.h",
         "file_cache.h",
         "routed_batch.h",
         "ggml_stage.h",

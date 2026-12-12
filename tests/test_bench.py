@@ -189,5 +189,7 @@ const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties);
         self.assertEqual(patched.count("routes.begin();"), 2)
         self.assertEqual(patched.count("routes.end();"), 2)
         self.assertIn("bool done = emit(pending);", patched)
+        padded = source.replace("warmup = false", "warmup                    = false")
+        self.assertIn("routes.install(params);", instrument(padded))
         with self.assertRaises(ValueError):
             instrument("unknown runner")

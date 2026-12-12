@@ -50,8 +50,8 @@ def launch(args):
     out = args.out.resolve()
     python = sys.executable
     model = args.model.resolve()
-    widths = sorted(set(args.widths))
-    if len(widths) < 2:
+    widths = [args.stage_trace] if args.stage_trace else sorted(set(args.widths))
+    if not args.stage_trace and len(widths) < 2:
         raise ValueError("Provide two or more candidate widths")
 
     def call(*command, save=None):
@@ -97,11 +97,13 @@ def launch(args):
 
         # Leave the user's existing checkout untouched. Both new trees use the same commit.
         source = args.source.resolve() if args.source else REPO
-        for name in ("adaptive", "trace"):
+        targets = ("trace",) if args.stage_trace else ("adaptive", "trace")
+        commit = None
+        for name in targets:
             path = build / name
             if not path.exists():
-                call("git", "clone", source if name == "adaptive" else build / "adaptive", path)
-                if name == "adaptive" and args.revision:
+                call("git", "clone", source if name == targets[0] else build / targets[0], path)
+                if name == targets[0] and args.revision:
                     call("git", "-C", path, "checkout", "--detach", args.revision)
                 call(python, "instrument.py", path, *(["--adaptive"] if name == "adaptive" else []))
             if not plan:
@@ -112,7 +114,7 @@ def launch(args):
                 revision = subprocess.check_output(
                     ["git", "-C", path, "rev-parse", "HEAD"], text=True
                 ).strip()
-                if name == "adaptive":
+                if commit is None:
                     commit = revision
                 elif revision != commit:
                     raise ValueError("Trace and adaptive builds must use the same commit")
@@ -193,6 +195,7 @@ def launch(args):
         "--runner",
         build / "trace/build/bin/llama-speculative-self",
         "--trace",
+        *(["--cpu-trace-only"] if args.stage_trace else []),
         "--warmup",
         0,
         "--repeats",
@@ -202,6 +205,8 @@ def launch(args):
         "--out",
         traces,
     )
+    if args.stage_trace:
+        return
     # Effective copy bandwidth includes call overhead. Avoid adding the setup time twice.
     costs = [
         "--expert-bytes",
@@ -262,6 +267,13 @@ def main():
     p.add_argument("--calibration", type=int, default=6)
     p.add_argument("--expert-bytes", type=int, default=786432)
     p.add_argument("--capacity", type=int, default=64)
+    p.add_argument(
+        "--stage-trace",
+        type=int,
+        choices=range(2, 33),
+        metavar="W",
+        help="Only build/collect CPU MoE routes at width W for stage.py",
+    )
     p.add_argument(
         "--widths", type=int, nargs="+", choices=range(2, 33), metavar="W", default=[4, 8, 16]
     )

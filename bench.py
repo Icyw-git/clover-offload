@@ -143,6 +143,11 @@ def run(args):
             )
     warm = [dict(rows[i % len(rows)], dataset_index=-i - 1) for i in range(args.warmup)]
     matrix = groups(widths)
+    if args.cpu_trace_only:
+        if not args.trace:
+            raise ValueError("--cpu-trace-only requires --trace")
+        widths = widths[1:]
+        matrix = [(f"cpu-{w}", w, True) for w in widths]
     if args.adaptive:
         if args.trace or args.rollback:
             raise ValueError("Adaptive runs require a timing build with rollback=0")
@@ -214,6 +219,9 @@ def main():
         help="Add adaptive groups using a calibrated profile and adaptive runner",
     )
     p.add_argument("--trace", action="store_true", help="Collect expert routes, exclude timings")
+    p.add_argument(
+        "--cpu-trace-only", action="store_true", help="Collect CPU MoE block routes only"
+    )
     p.set_defaults(func=run)
     p = sub.add_parser("report")
     p.add_argument("directory", type=Path)
