@@ -27,7 +27,7 @@ def validate(row, mode):
     phases = report.decode_phases(row)
     probes = row["kv"]
     windows = sum(phases.values()) if mode != "off" else 0
-    commits = phases["ar"] + phases["verify"] if mode != "off" else 0
+    commits = phases["ar"] + phases["draft"] if mode != "off" else 0
     if (
         probes["mode"] != mode
         or probes["windows"] != windows

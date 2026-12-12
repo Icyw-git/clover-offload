@@ -58,6 +58,34 @@ def results(root, run, requests, rollback, include_warmup=False):
                 yield d
 
 
+def verification_work(lengths, widths, chunk, rollback):
+    """Reconstruct rows from accepted proposals, independently of runner counters."""
+    if not 0 <= chunk <= 32:
+        raise ValueError("Invalid verification chunk")
+    calls = rows = replay_rows = trimmed_rows = replays = 0
+    for n, width in zip(lengths, widths, strict=True):
+        if not 0 <= n < width:
+            raise ValueError("Invalid accepted prefix")
+        step = chunk or width
+        keep = n + 1  # include the input pending token
+        passes = (keep + step - 1) // step
+        evaluated = min(width, passes * step)
+        calls += passes
+        rows += evaluated
+        if keep < evaluated:
+            if rollback:
+                trimmed_rows += evaluated - keep
+            else:
+                replays += 1
+                replay_rows += keep
+    return (
+        dict(
+            chunk=chunk, calls=calls, rows=rows, replay_rows=replay_rows, trimmed_rows=trimmed_rows
+        ),
+        replays,
+    )
+
+
 def decode_phases(record, adaptive=False):
     lengths = record["accepted_lengths"]
     widths = (
@@ -65,17 +93,20 @@ def decode_phases(record, adaptive=False):
         if adaptive
         else [record["width"]] * len(lengths)
     )
-    if any(not 0 <= n < w for n, w in zip(lengths, widths, strict=True)):
-        raise ValueError("Invalid accepted prefix")
-    partial = sum(n + 1 < w for n, w in zip(lengths, widths))
+    stats = record.get("verification")
+    expected, replays = verification_work(
+        lengths, widths, stats["chunk"] if stats is not None else 0, record.get("rollback", False)
+    )
+    if stats is not None and stats != expected:
+        raise ValueError("Inconsistent verification counters")
     # A final speculative step may commit more inputs than the output limit allows.
     # A short context tail instead falls back to individual AR steps.
     committed = sum(lengths) + len(lengths)
     ar = max(0, len(record["tokens"]) - 1 - committed)
     phases = dict(
         draft=len(lengths),
-        verify=len(lengths),
-        replay=0 if record.get("rollback") else partial,
+        verify=expected["calls"],
+        replay=replays,
         ar=ar,
     )
     if "committed_prefix" in record:

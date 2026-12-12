@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from textwrap import indent
 
 import instrument
 
@@ -72,6 +73,43 @@ def patch_header(source):
     )
 
 
+def patch_verifier(source):
+    """Retain the original CPU/device selector for a single verification pass."""
+    source = once(
+        source,
+        r"auto logits = \[&\]\(int row, bool preview\)",
+        "auto logits = [&](int row, bool preview, int global_row = -1)",
+    )
+    source = once(
+        source,
+        r"penalties->apply\(adjusted\.data\(\), row, width, preview\);",
+        "penalties->apply(adjusted.data(), global_row < 0 ? row : global_row, width, preview);",
+    )
+
+    def branch(match):
+        original = once(match.group(), r"^    int n = 0;\n", "")
+        split = (NATIVE / "verify_chunks.inc").read_text(encoding="utf-8")
+        return (
+            "    int n = 0;\n    if (control.segmented()) {\n"
+            + indent(split, "        ")
+            + "    } else {\n"
+            + indent(original, "    ")
+            + "    }\n"
+        )
+
+    source = once(
+        source,
+        r"^    const bool device_selected = self_decode\([\s\S]*?(?=^    result\.verify_s =)",
+        branch,
+    )
+    return once(
+        source,
+        r"^    // Keep block\[0\][^\n]*\n    // so trim[^\n]*\n    if \(n \+ 1 < width\) \{",
+        "    // Only the decoded suffix needs rollback. Untouched blocks have no KV entries.\n"
+        "    if (n + 1 < control.verify_end()) {",
+    )
+
+
 def patch_step(source):
     signature = r"^self_spec_round common_self_spec_step\([^{]+\) \{"
 
@@ -84,7 +122,7 @@ def patch_step(source):
             + ", clover::BlockState & control, clover::KvProbe & kv) {"
         )
 
-    source = once(source, signature, overload)
+    source = patch_verifier(once(source, signature, overload))
     # Enter verify only after the non-causal preview has been discarded.
     for anchor, action in (
         (
@@ -113,7 +151,9 @@ def patch_control(source):
         ),
         (
             r"^([ \t]*)bool done = emit\(pending\);",
-            r'\1clover::BlockState control(pos);\n\1clover::KvProbe kv(std::getenv("CLOVER_KV"));\n\g<0>',
+            r'\1clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0));\n'
+            r'\1if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");\n'
+            r'\1clover::KvProbe kv(std::getenv("CLOVER_KV"));\n\g<0>',
         ),
         (
             r"^([ \t]*)if \(common_self_decode\(ctx, \{ pending \},",
@@ -130,6 +170,9 @@ def patch_control(source):
         (
             r'^([ \t]*)\{\s*"accepted_lengths"\s*,\s*accepted_lengths\s*\},',
             r'\1{ "committed_prefix", control.prefix() },\n'
+            r'\1{ "verification", {{"chunk",control.chunk()}, {"calls",control.stats().calls},\n'
+            r'\1     {"rows",control.stats().rows}, {"replay_rows",control.stats().replay_rows},\n'
+            r'\1     {"trimmed_rows",control.stats().trimmed_rows}} },\n'
             r'\1{ "kv", {{"mode",kv.mode()}, {"checks",kv.checks}, {"windows",kv.windows},\n'
             r'\1         {"eligible_bytes",kv.eligible_bytes}, {"hinted_bytes",kv.hinted_bytes()}} },\n\g<0>',
         ),

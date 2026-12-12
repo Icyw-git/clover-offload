@@ -1,5 +1,57 @@
 # Clover 单卡推理实验
 
+## v10 整块草拟与分块验证
+
+本轮研究一个具体问题。草拟仍然一次生成整窗，验证遇到第一个不匹配就可以停止。将验证拆小，能省掉多余的计算和权重读取，但会增加独立解码调用。这里在 [dllm.cpp 固定提交](https://github.com/DiffuSpace/dllm.cpp/tree/1a9fed72beb18d69b01f11d8ad5db5c7aa99733f) 的 common_self_spec_step 内复用了上游的自推测路径。参考 [Diffulex 的请求后处理](https://github.com/SJTU-DENG-Lab/Diffulex/blob/37b1f7f818df3df24e72a278f2f21b687174d3e6/diffulex/engine/request.py) 对前序块就绪的要求，按顺序推进同一序列的多个验证段。每轮只有一个非因果草拟窗口，不包含多块并行去噪或独立的多请求调度。
+
+两份补丁都含分块验证功能，选择一份即可。CPU 机器用 patches/dllm-control.patch。需要专家搬运实验时用 patches/dllm-stage.patch。stage.py build 会自动应用对应补丁，不要叠加旧版。未设置 CLOVER_VERIFY_CHUNK 或设为 0 时，使用原有整块验证路径。正整数指定每次因果前向最多处理的输入行数，只支持 greedy 验证。段长不小于实际草拟宽度时仍走整块路径。
+
+### 正确性约定
+
+- native/block_state.h 分开维护已提交前缀和当前验证段的起始位置。每个段的最后一行也预测下一段的首个 token。命中后才能继续，失配时丢弃后续段并保留验证器给出的新 pending。读取 logits 用段内行号，惩罚项使用完整草拟窗口内的行号。
+- 假设窗口宽 W、段长 C、接受 n 个提议，应保留 K = n + 1 行，其中包括旧 pending。实际验证行数 V = min(W, ceil(K/C) × C)。V = K 时直接提交。V > K 时按原选项裁剪 V − K 行，或恢复最初状态并重放 K 行。未执行的段不写入 KV。提交前即使已有通过的段，也不会提前移动持久前缀。
+- 例如 W = 16 且接受 3 个提议。关闭回滚时，整块路径做 16 行验证加 4 行重放，段长 4 时只做 4 行验证。两者都要先完成 16 行的草拟。若 15 个提议全部通过，段长 4 要调用验证器四次，整块只需一次。
+- chunk = 1 仍然有整窗草拟。真正的逐 token 自回归基线是 width = 0。CPU 实验固定 -ngl 0，与 KV 提示、专家路由采集和动态宽度校准分开运行。
+
+### 本机可以复现的实验
+
+```bash
+python -B -m unittest discover -s tests
+python -B verify_study.py --width 16 --out verify_w16.csv
+python -B verify_io.py --out runs/verify-io
+python -B bench.py run --verify-chunks 1 2 4 8 --widths 8 16 --repeats 3 --requests examples/kv-plan.json --dry-run --out runs/verify-plan
+```
+
+examples/verify_w16.csv 和 examples/verify_w16_trim.csv 是逐个接受长度的操作次数表。tests/verify_constexpr.cpp 独立验证草拟宽度 2 至 32、各段长、每种首拒位置或全接受以及两种回滚方式，合计 21,824 个组合。可用 clang++ -std=c++17 -fconstexpr-steps=4000000 -fsyntax-only tests/verify_constexpr.cpp 单独检查。
+
+examples/v10/synthetic_io.csv 记录 90 组带哈希校验的临时文件回放。每个种子用相同的 top-8 合成路由比较 5 种验证策略、3 种 DRAM 容量和两种回滚设置。每个种子连续执行 16 轮，每种接受长度各出现一次，顺序打乱。选取 0 和 12 两层，每层 16 个专家槽，每位专家用 4 KiB 测试数据，每次最多合并 16 个连续专家。草拟、验证、重放都计入。重放使用相同的因果路由前缀。不同实验重新初始化两层缓存。文件读取量由应用层 readinto 计数，操作系统页缓存可能满足读取。设备槽位在 CPU 上模拟。以下三行是三个随机种子合计、关闭回滚、使用重放时的结果，每行各策略均提交 408 个输入。
+
+| 应用层 DRAM 容量 | 整块验证读取字节 | 段长 4 读取字节 | 降幅 |
+|---|---:|---:|---:|
+| 0 | 32,002,048 | 26,173,440 | 18.21% |
+| 256 KiB | 13,582,336 | 12,791,808 | 5.82% |
+| 1 MiB | 1,609,728 | 1,609,728 | 0% |
+
+完整计数见 examples/v10/synthetic_io_summary.csv。段长 1 在无应用缓存时减少 33.50% 的读取字节，但专家计算分批数从 1,095 增至 1,243。段长 4 的分批数为 941。这里的分批数还受槽位容量影响，不能当作验证器调用次数。该回放只用于验证机制，无法代替真实模型路由、物理 SSD 流量或吞吐测量。
+
+### 拿到 CPU 模型环境后
+
+以下命令要求完整上游 Git 仓库、CMake、C++17 工具链、Clover 权重和真实分词后的 requests.json。示例计划中的占位 token 只用于 --dry-run。
+
+```bash
+UPSTREAM=/path/to/dllm.cpp
+python stage.py build --source "$UPSTREAM" --cpu-control --checkout build-clover/control-v10
+python bench.py run --verify-chunks 1 2 4 8 --widths 8 16 --repeats 3 --warmup 1 \
+    --runner build-clover/control-v10/build/bin/llama-speculative-self \
+    --model models/Clover-35B-A3B-Preview-Q4_0.gguf --requests requests.json \
+    --rollback 0 --out runs/verify-v10
+python bench.py report runs/verify-v10
+```
+
+先跑 30 组轮换实验，复测时把 --rollback 改成 1 并使用新目录。报告从每轮接受长度独立重算调用次数、验证、重放和裁剪行数。verify_pairs.csv 给出逐请求对照。verify_summary.csv 的 speedup_vs_full 等于相同宽度的整块耗时除以当前耗时。相同宽度下生成 token、接受序列或提交位置不一致会令对应加速比留空，并返回失败。与 AR 输出不一致时，speedup_vs_ar 留空。预热不计入吞吐。用实际测量的每秒输出 token 数判断是否值得开启。
+
+本机在上游七份改动文件上完成补丁实际应用，用 Clang 检查了两版运行器、解码实现、KV 缓存和 C++ 编译期断言。CUDA 依赖采用声明替身。Windows 本机的 MinGW 无法启动，缺少 CMake 和 GPU，尚未完成完整原生链接、执行上游自检或模型推理。下文各版本保留当时的范围说明。
+
 ## v9 在 Clover 的 CPU 注意力缓存上测试 KV 预取
 
 本版在 [dllm.cpp 固定提交](https://github.com/DiffuSpace/dllm.cpp/tree/1a9fed72beb18d69b01f11d8ad5db5c7aa99733f) 上延续单序列实验。两份补丁均包含 KV 功能。没有 GPU 时使用 patches/dllm-control.patch，或者用下方构建命令自动应用它。无需叠加旧补丁。tests/fixtures 现有七份上游源文件，可离线校验哈希和重建补丁。后文 v8 及更早小节保留当时的实验背景。

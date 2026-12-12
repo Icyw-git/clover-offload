@@ -51,9 +51,11 @@ class UpstreamPatch(unittest.TestCase):
             "restore(ctx, state, pos);",
             "control.verify();",
             "kv.visit(ctx, control);",
+            "common_self_decode(ctx, part, pos + begin, true);",
+            "control.verify_chunks(",
             "const bool device_selected = self_decode(",
             "control.accept(",
-            "if (n + 1 < width)",
+            "if (n + 1 < control.verify_end())",
             "restore(ctx, state, pos);",
             "kv.visit(ctx, control);",
             "common_self_decode(ctx, { block.begin()",
@@ -68,6 +70,10 @@ class UpstreamPatch(unittest.TestCase):
         self.assertIn("--clover-control-check", runner)
         self.assertIn("control.ar(pos);", runner)
         self.assertIn("committed_prefix", runner)
+        self.assertIn("CLOVER_VERIFY_CHUNK", runner)
+        self.assertIn("control.stats().rows", runner)
+        self.assertIn("global_row < 0 ? row : global_row", body)
+        self.assertIn("if (begin) kv.visit(ctx, control);", body)
         self.assertIn("clover::KvProbe kv(", runner)
         self.assertIn("hinted_bytes", runner)
         self.assertEqual(runner.count("kv.visit(ctx, control);"), 2)

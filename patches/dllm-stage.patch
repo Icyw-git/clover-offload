@@ -1,18 +1,28 @@
 --- /dev/null
 +++ b/common/block_state.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,112 @@
 +#pragma once
 +
++#include <algorithm>
++#include <cstdint>
 +#include <stdexcept>
 +
 +namespace clover {
 +
-+// Diffulex block lifecycle, specialized to one speculative block in sequence 0.
 +// The prefix counts KV inputs. The verifier's new pending token is not in KV.
 +enum class BlockStatus { Active, ToCache, InCache };
 +enum class Phase { Idle, Draft, Verify, Replay, Trim, Keep, AR };
 +
++struct VerifyStats {
++    std::int64_t calls = 0, rows = 0, replay_rows = 0, trimmed_rows = 0;
++};
++
++// A single draft window can contain multiple ordered causal verification blocks.
++// [0, begin_) passed verification but becomes durable only on commit().
 +class BlockState {
++    int chunk_;
++    int begin_ = 0;
++    VerifyStats stats_;
 +    int prefix_;
 +    int width_ = 0;
 +    int keep_ = 0;
@@ -21,12 +31,23 @@
 +    constexpr void start(int pos, int width, Phase phase) {
 +        if (phase_ != Phase::Idle || prefix_ != pos)
 +            throw std::logic_error("block must start at the committed prefix");
++        begin_ = 0;
 +        width_ = width;
 +        phase_ = phase;
 +    }
 +
 +public:
-+    explicit constexpr BlockState(int prefix) : prefix_(prefix) {}
++    explicit constexpr BlockState(int prefix, int chunk = 0) : chunk_(chunk), prefix_(prefix) {
++        if (chunk < 0 || chunk > 32) throw std::invalid_argument("CLOVER_VERIFY_CHUNK must be 0..32");
++    }
++
++    constexpr int chunk() const { return chunk_; }
++    constexpr bool segmented() const { return chunk_ > 0 && chunk_ < width_; }
++    constexpr int verify_end() const {
++        return segmented() ? std::min(begin_ + chunk_, width_) : width_;
++    }
++    constexpr int kv_prefix() const { return phase_ == Phase::Verify ? prefix_ + begin_ : prefix_; }
++    constexpr const VerifyStats &stats() const { return stats_; }
 +
 +    constexpr Phase phase() const { return phase_; }
 +    constexpr int prefix() const { return prefix_; }
@@ -46,11 +67,30 @@
 +        phase_ = Phase::Verify;
 +    }
 +
++    // Local logits restart at zero on every decode. Proposal and penalty
++    // indices span the whole draft, including the next block's first token.
++    template<class Tokens, class Decode, class Predict, class Token>
++    constexpr int verify_chunks(const Tokens &tokens, Decode decode, Predict predict, Token &pending) {
++        if (phase_ != Phase::Verify) throw std::logic_error("verification requires a restored prefix");
++        for (;;) {
++            const int end = verify_end();
++            decode(begin_, end);
++            for (int row = begin_; row < end; ++row) {
++                const auto next = predict(row - begin_, row);
++                if (row + 1 == width_ || next != tokens[row + 1]) {
++                    pending = next;
++                    return row;
++                }
++            }
++            begin_ = end;
++        }
++    }
++
 +    constexpr void accept(int n, bool rollback) {
-+        if (phase_ != Phase::Verify || n < 0 || n >= width_)
++        if (phase_ != Phase::Verify || n < begin_ || n >= verify_end())
 +            throw std::logic_error("invalid accepted prefix");
 +        keep_ = 1 + n;
-+        phase_ = keep_ == width_ ? Phase::Keep : (rollback ? Phase::Trim : Phase::Replay);
++        phase_ = keep_ == verify_end() ? Phase::Keep : (rollback ? Phase::Trim : Phase::Replay);
 +    }
 +
 +    constexpr void ar(int pos) {
@@ -61,6 +101,12 @@
 +    // Called only after the upstream trim, replay, or single-token decode succeeds.
 +    constexpr void commit() {
 +        if (status() != BlockStatus::ToCache) throw std::logic_error("no verified prefix");
++        if (phase_ != Phase::AR) {
++            stats_.calls += segmented() ? begin_ / chunk_ + 1 : 1;
++            stats_.rows += verify_end();
++            if (phase_ == Phase::Replay) stats_.replay_rows += keep_;
++            if (phase_ == Phase::Trim) stats_.trimmed_rows += verify_end() - keep_;
++        }
 +        prefix_ += keep_;
 +        phase_ = Phase::Idle;
 +    }
@@ -101,7 +147,7 @@
 +        if (!enabled_) return;
 +        // After commit only validate metadata. Hint just before an actual decode.
 +        const bool decode = block.phase() != Phase::Idle;
-+        const auto bytes = visit_kv(ctx, block.prefix(), decode && prefetch_);
++        const auto bytes = visit_kv(ctx, block.kv_prefix(), decode && prefetch_);
 +        ++checks;
 +        if (decode) {
 +            ++windows;
@@ -118,7 +164,7 @@
  #include "speculative-self.h"
  #include "speculative-penalty.h"
  #include "common.h"
-@@ -115,10 +116,19 @@
+@@ -115,23 +116,32 @@
  
  self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
                                       const common_self_penalty * penalties) {
@@ -138,7 +184,22 @@
      ggml_logits_selection selected{};
      const bool penalized = penalties && penalties->active(width);
      auto * selection = !opt.exact && width == 16 ? &selected : nullptr;
-@@ -163,6 +173,8 @@
+     auto * backend_penalties = penalized ? penalties : nullptr;
+     std::vector<ggml_logits_penalty_entry> entries;
+     std::vector<float> adjusted;
+-    auto logits = [&](int row, bool preview) {
++    auto logits = [&](int row, bool preview, int global_row = -1) {
+         const float * raw = llama_get_logits_ith(ctx, row);
+         if (!penalized) {
+             return raw;
+         }
+         adjusted.assign(raw, raw + nv);
+-        penalties->apply(adjusted.data(), row, width, preview);
++        penalties->apply(adjusted.data(), global_row < 0 ? row : global_row, width, preview);
+         return static_cast<const float *>(adjusted.data());
+     };
+     auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
+@@ -163,38 +173,57 @@
          restore(ctx, state, pos);
      }
      result.draft_s = seconds(t);
@@ -146,16 +207,58 @@
 +    kv.visit(ctx, control);
      t = Clock::now();
      llama_set_n_expert_used(ctx, opt.verify_experts);
-     const bool device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries);
-@@ -181,6 +193,7 @@
-         pending = best(logits(n, false), nv);
+-    const bool device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries);
+-    // Causal row n predicts block[n + 1]. Accept consecutive proposals from the left:
+-    // after the first rejection, later rows were conditioned on a token we will discard.
+-    // Row n also supplies the next pending token, including when every proposal passes.
+     int n = 0;
+-    if (device_selected) {
+-        result.gpu_verify = true;
+-        n = selected.accepted;
+-        pending = selected.best[n];
++    if (control.segmented()) {
++        std::vector<llama_token> part;
++        part.reserve(control.chunk());
++        auto decode = [&](int begin, int end) {
++            if (begin) kv.visit(ctx, control);
++            part.assign(block.begin() + begin, block.begin() + end);
++            common_self_decode(ctx, part, pos + begin, true);
++        };
++        auto predict = [&](int local, int global) {
++            return best(logits(local, false, global), nv);
++        };
++        n = control.verify_chunks(block, decode, predict, pending);
+     } else {
+-        while (n < width - 1 && accept(logits(n, false), nv, block[n + 1], opt.exact)) {
+-            ++n;
+-        }
+-        pending = best(logits(n, false), nv);
++        const bool device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries);
++        // Causal row n predicts block[n + 1]. Accept consecutive proposals from the left:
++        // after the first rejection, later rows were conditioned on a token we will discard.
++        // Row n also supplies the next pending token, including when every proposal passes.
++        if (device_selected) {
++            result.gpu_verify = true;
++            n = selected.accepted;
++            pending = selected.best[n];
++        } else {
++            while (n < width - 1 && accept(logits(n, false), nv, block[n + 1], opt.exact)) {
++                ++n;
++            }
++            pending = best(logits(n, false), nv);
++        }
      }
      result.verify_s = seconds(t);
 +    control.accept(n, opt.rollback);
      t = Clock::now();
-     // Keep block[0] and the n accepted proposals. Verification evaluated the whole block,
-     // so trim the suffix or restore the saved prefix and replay those n + 1 inputs.
-@@ -191,10 +204,13 @@
+-    // Keep block[0] and the n accepted proposals. Verification evaluated the whole block,
+-    // so trim the suffix or restore the saved prefix and replay those n + 1 inputs.
+-    if (n + 1 < width) {
++    // Only the decoded suffix needs rollback. Untouched blocks have no KV entries.
++    if (n + 1 < control.verify_end()) {
+         if (opt.rollback) {
+             if (!llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + n + 1, -1)) {
+                 throw std::runtime_error("recurrent rollback");
              }
          } else {
              restore(ctx, state, pos);
@@ -181,7 +284,7 @@
 +                                     const common_self_penalty * penalties, clover::BlockState & control, clover::KvProbe & kv);
 --- /dev/null
 +++ b/examples/speculative-self/block_check.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,104 @@
 +#pragma once
 +
 +#include "block_state.h"
@@ -216,6 +319,54 @@
 +}
 +static_assert(block_test(), "speculative prefix and block lifecycle");
 +
++// A synthetic greedy verifier selects the proposal until row 'stop'.
++// It can only inspect rows from the most recently decoded chunk.
++constexpr bool check_chunks(int width, int chunk, int stop, bool rollback) {
++    int tokens[32] = {};
++    for (int i = 0; i < width; ++i) tokens[i] = 100 + i;
++    BlockState state(7, chunk);
++    state.draft(7, width);
++    state.verify();
++    int first = 0, decoded = 0, calls = 0, pending = 0;
++    bool valid = true;
++    auto decode = [&](int begin, int end) {
++        valid = valid && begin == decoded && state.kv_prefix() == 7 + begin &&
++                state.prefix() == 7 && end == std::min(width, begin + chunk);
++        first = begin;
++        decoded = end;
++        ++calls;
++    };
++    auto predict = [&](int local, int global) {
++        valid = valid && local + first == global && global < decoded && global <= stop;
++        return global == stop ? -1 : tokens[global + 1];
++    };
++    const int n = state.verify_chunks(tokens, decode, predict, pending);
++    if (!valid || pending != -1 || n != stop || calls != 1 + stop / chunk) return false;
++    state.accept(n, rollback);
++    const int keep = stop + 1;
++    const int excess = decoded - keep;
++    const Phase expected = !excess ? Phase::Keep : (rollback ? Phase::Trim : Phase::Replay);
++    if (state.phase() != expected || state.prefix() != 7) return false;
++    state.commit();
++    const auto &s = state.stats();
++    if (state.prefix() != 7 + keep || s.calls != calls || s.rows != decoded ||
++        s.trimmed_rows != (rollback ? excess : 0) ||
++        s.replay_rows != (!rollback && excess ? keep : 0)) return false;
++    state.ar(7 + keep);
++    state.commit();
++    return state.kv_prefix() == 8 + keep && s.rows == decoded;
++}
++
++constexpr bool check_chunk_width(int width, bool rollback) {
++    for (int chunk = 1; chunk < width; ++chunk)
++        for (int stop = 0; stop < width; ++stop)
++            if (!check_chunks(width, chunk, stop, rollback)) return false;
++    return true;
++}
++
++static_assert(check_chunk_width(8, false) && check_chunk_width(9, true), "chunk boundaries");
++static_assert(check_chunks(32, 1, 31, false) && check_chunks(32, 7, 28, true), "long window");
++
 +inline void check_block_control() {
 +    BlockState state(5);
 +    auto rejected = [](auto op) {
@@ -231,6 +382,9 @@
 +    rejected([&] { state.draft(6, 4); });
 +    state.commit();
 +    rejected([&] { state.commit(); });
++    for (int width = 2; width <= 32; ++width)
++        if (!check_chunk_width(width, false) || !check_chunk_width(width, true))
++            throw std::runtime_error("segmented verification mismatch");
 +    if (!block_test()) throw std::runtime_error("committed prefix mismatch");
 +}
 +
@@ -1255,11 +1409,12 @@
      llama_memory_clear(llama_get_memory(ctx), true);
      llama_set_causal_attn(ctx, true);
      llama_set_n_expert_used(ctx, 0);
-@@ -107,11 +112,16 @@
+@@ -107,11 +112,17 @@
          text += common_token_to_piece(vocab, t, true);
          return llama_vocab_is_eog(vocab, t) || int(generated.size()) >= limit;
      };
-+    clover::BlockState control(pos);
++    clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0));
++    if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");
 +    clover::KvProbe kv(std::getenv("CLOVER_KV"));
      bool done = emit(pending);
      while (!done && pos < int(llama_n_ctx_seq(ctx))) {
@@ -1272,7 +1427,7 @@
              if (common_self_decode(ctx, { pending }, pos++, true, width == 0 && !penalized ? selection : nullptr)) {
                  ++gpu_ar;
                  pending = selected.best[0];
-@@ -123,14 +133,20 @@
+@@ -123,14 +134,20 @@
                  }
                  pending = best(logits.data(), nv);
              }
@@ -1295,11 +1450,14 @@
          accepted += n;
          pos += n + 1;
          gpu_draft += round.gpu_draft;
-@@ -161,6 +177,11 @@
+@@ -161,6 +178,14 @@
          { "gpu_draft", gpu_draft },
          { "gpu_verify", gpu_verify },
          { "gpu_ar", gpu_ar },
 +        { "committed_prefix", control.prefix() },
++        { "verification", {{"chunk",control.chunk()}, {"calls",control.stats().calls},
++             {"rows",control.stats().rows}, {"replay_rows",control.stats().replay_rows},
++             {"trimmed_rows",control.stats().trimmed_rows}} },
 +        { "kv", {{"mode",kv.mode()}, {"checks",kv.checks}, {"windows",kv.windows},
 +                 {"eligible_bytes",kv.eligible_bytes}, {"hinted_bytes",kv.hinted_bytes()}} },
 +        { "stage_rounds", clover::stage::Session::round_log() },
@@ -1307,7 +1465,7 @@
          { "accepted_lengths", accepted_lengths },
          { "drafted", drafted },
          { "accepted", accepted },
-@@ -172,6 +193,22 @@
+@@ -172,6 +197,22 @@
  }
  
  int main(int argc, char ** argv) try {
@@ -1330,7 +1488,7 @@
      common_params params;
      params.sampling.temp = 0.0f;
      if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI, usage)) {
-@@ -184,6 +221,8 @@
+@@ -184,6 +225,8 @@
      }
      params.sampling.backend_sampling = false;
      params.warmup                    = false;
@@ -1339,7 +1497,7 @@
      common_init();
      llama_backend_init();
      if (opt.rollback) {
-@@ -223,6 +262,7 @@
+@@ -223,6 +266,7 @@
      }
  
      const auto *  vocab = llama_model_get_vocab(model);

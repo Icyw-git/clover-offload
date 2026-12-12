@@ -12,6 +12,7 @@ import sys
 
 import report
 import kv_study
+import verify_study
 
 
 def prepare(args):
@@ -70,14 +71,16 @@ def metadata(args, runner):
     }
 
 
-def execute(args, directory, width, cpu, profile=None, stage_config=None, kv_mode=None):
+def execute(
+    args, directory, width, cpu, profile=None, stage_config=None, kv_mode=None, verify_chunk=None
+):
     directory.mkdir()
     command = [
         str(args.runner.resolve()),
         "-m",
         str(args.model.resolve()),
         "-ngl",
-        "0" if kv_mode else "99",
+        "0" if kv_mode or verify_chunk is not None else "99",
         "-c",
         str(args.ctx),
         "-t",
@@ -99,6 +102,8 @@ def execute(args, directory, width, cpu, profile=None, stage_config=None, kv_mod
         "SPEC_SELF_REQUESTS": str((args.out / "requests.json").resolve()),
         "SPEC_SELF_RESULTS": str((directory / "results.jsonl").resolve()),
     }
+    if verify_chunk is not None:
+        settings["CLOVER_VERIFY_CHUNK"] = str(verify_chunk)
     if kv_mode:
         command += ["--flash-attn", "on", "--no-kv-offload"]
         settings["CLOVER_KV"] = kv_mode
@@ -114,6 +119,7 @@ def execute(args, directory, width, cpu, profile=None, stage_config=None, kv_mod
     )
     env = os.environ.copy()
     for key in (
+        "CLOVER_VERIFY_CHUNK",
         "CLOVER_KV",
         "CLOVER_TRACE",
         "CLOVER_WIDTH_PROFILE",
@@ -149,6 +155,11 @@ def run(args):
     warm = [dict(rows[i % len(rows)], dataset_index=-i - 1) for i in range(args.warmup)]
     if args.kv and (args.trace or args.adaptive or args.cpu_trace_only):
         raise ValueError("Use a separate run for the host KV experiment")
+    if args.verify_chunks:
+        if args.trace or args.adaptive or args.cpu_trace_only or args.kv:
+            raise ValueError("Use a separate run for segmented verification")
+        if max(args.verify_chunks) >= max(widths):
+            raise ValueError("Each verification chunk must split at least one draft width")
     matrix = groups(widths)
     if args.cpu_trace_only:
         if not args.trace:
@@ -161,6 +172,9 @@ def run(args):
         matrix += [("gpu-auto", max(widths), False), ("cpu-auto", max(widths), True)]
     runs = []
     for rep in range(args.repeats):
+        if args.verify_chunks:
+            runs.extend(verify_study.schedule(widths, args.verify_chunks, rep))
+            continue
         if args.kv:
             runs.extend(kv_study.schedule(widths, rep))
             continue
@@ -168,6 +182,8 @@ def run(args):
         for name, width, cpu in matrix[shift:] + matrix[:shift]:
             runs.append(dict(name=name, width=width, cpu=cpu, rep=rep, folder=f"{rep:02}-{name}"))
     manifest = dict(kv=args.kv, widths=widths, runs=runs, trace=args.trace, rollback=args.rollback)
+    if args.verify_chunks:
+        manifest.update(verify_chunks=args.verify_chunks, repeats=args.repeats)
     if not args.dry_run:
         runner = args.runner.resolve(strict=True)
         manifest.update(metadata(args, runner))
@@ -200,8 +216,11 @@ def run(args):
             entry["cpu"],
             entry.get("profile"),
             kv_mode=entry.get("kv_mode"),
+            verify_chunk=entry.get("verify_chunk"),
         )
-    if args.kv:
+    if args.verify_chunks:
+        verify_study.summarize(args.out)
+    elif args.kv:
         kv_study.summarize(args.out)
     elif args.trace:
         print("Trace collection only. Use replay.py for analysis.")
@@ -211,8 +230,12 @@ def run(args):
 
 def rerun_report(args):
     manifest = json.loads((args.directory / "manifest.json").read_text(encoding="utf-8"))
-    summarize = kv_study.summarize if manifest.get("kv") else report.summarize
-    summarize(args.directory)
+    if manifest.get("verify_chunks"):
+        verify_study.summarize(args.directory)
+    elif manifest.get("kv"):
+        kv_study.summarize(args.directory)
+    else:
+        report.summarize(args.directory)
 
 
 def main():
@@ -243,6 +266,14 @@ def main():
     )
     p.add_argument(
         "--kv", action="store_true", help="Compare CPU KV off, metadata checks and prefetch"
+    )
+    p.add_argument(
+        "--verify-chunks",
+        type=int,
+        nargs="+",
+        choices=range(1, 32),
+        metavar="C",
+        help="CPU: compare segmented verification with full verification and AR",
     )
     p.add_argument("--trace", action="store_true", help="Collect expert routes, exclude timings")
     p.add_argument(

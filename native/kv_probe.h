@@ -29,7 +29,7 @@ public:
         if (!enabled_) return;
         // After commit only validate metadata. Hint just before an actual decode.
         const bool decode = block.phase() != Phase::Idle;
-        const auto bytes = visit_kv(ctx, block.prefix(), decode && prefetch_);
+        const auto bytes = visit_kv(ctx, block.kv_prefix(), decode && prefetch_);
         ++checks;
         if (decode) {
             ++windows;
