@@ -1,4 +1,6 @@
 #include "expert_cache.h"
+#include "file_cache.h"
+#include <sstream>
 #include "routed_batch.h"
 #include "width_policy.h"
 
@@ -125,6 +127,40 @@ static void shared_queue_test() {
     check(order.size() == 3, "shared copy worker stopped early");
 }
 
+static void file_cache_test() {
+    // Four bytes of metadata, then two tiny layers. IDs 0..7 are permuted in the graph.
+    auto file = std::make_unique<std::istringstream>("headABCDEFGHabcdefgh");
+    FileCache host(std::move(file), 8, 4);
+    FileStats stats;
+    std::array<char, 8> device{};
+    auto send = [&](size_t slot, const char *data) { device.at(slot) = *data; };
+    const int32_t ids[] = {5, 2, 4, 0, 1, 7, 6, 3};
+    for (int il : {0, 0, 1}) {
+        ExpertCache cache(8, [&](const Copies &copies) {
+            host.fetch(copies, 4 + il*8, 1, stats, send);
+        });
+        RoutedBatch batch(cache, il, ids, 8);
+        batch.wait();
+        for (int j = 0; j < 8; ++j)
+            check(device.at(batch.remapped[j]) == (il ? 'a' : 'A') + ids[j],
+                  "wrong file offset or merged slot");
+    }
+    check(stats.dram_hits == 8 && stats.file_reads == 4 && stats.file_bytes == 16,
+          "file cache counts");
+    check(host.resident_bytes() == 8, "global host budget");
+    host.reset();
+    check(host.resident_bytes() == 0, "host cache survives reset");
+    ExpertCache truncated(1, [&](const Copies &copies) {
+        host.fetch(copies, 20, 1, stats, send);
+    });
+    try {
+        truncated.acquire({0, 0})->wait();
+    } catch (const std::runtime_error &) {
+        return;
+    }
+    throw std::runtime_error("short file read not propagated");
+}
+
 static void width_test() {
     std::vector<WidthCost> costs{{4,100,10,0.9,0,0.9}, {16,150,60,0.8,0,0.9}};
     WidthPolicy fast(costs, 1), slow(costs, 100);
@@ -141,6 +177,7 @@ int main(int argc, char **argv) {
     projection_test();
     pending_test();
     shared_queue_test();
+    file_cache_test();
     error_test();
     width_test();
     if (argc == 2) {

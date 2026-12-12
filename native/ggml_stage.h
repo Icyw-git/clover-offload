@@ -3,6 +3,7 @@
 // Experimental standalone-runner adapter. Selected CPU MoE down projections,
 // one CUDA device. GGML performs the quantized matmul unchanged.
 #include "routed_batch.h"
+#include "file_cache.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-alloc.h"
@@ -68,6 +69,7 @@ struct Graph {
 
 struct Transfer {
     std::shared_ptr<CopyQueue> queue = std::make_shared<CopyQueue>();
+    std::unique_ptr<FileCache> file;
     cudaStream_t stream{};
     void *pinned = nullptr;
 
@@ -108,20 +110,28 @@ class Projection {
     ggml_tensor *weights;
     std::map<int, std::unique_ptr<Graph>> graphs;
     std::shared_ptr<Transfer> transfer;
-    ExpertCache cache; // drains its worker before the CUDA resources are destroyed
+    FileStats io;
+    ExpertCache cache; // drain before destroying io or CUDA storage
 
 public:
     Stats stats;
 
     Projection(ggml_backend_t gpu, const ggml_tensor *src, int il, int slots,
-               std::shared_ptr<Transfer> lane = {})
+               std::shared_ptr<Transfer> lane = {}, std::uint64_t offset = 0)
         : backend(gpu), base(static_cast<const unsigned char *>(src->data)),
           bytes(src->nb[2]), layer(il),
           weights(ggml_new_tensor_3d(storage.ctx, src->type, src->ne[0], src->ne[1], slots)),
           transfer(lane ? std::move(lane) : std::make_shared<Transfer>(bytes)),
-          cache(slots, [this](Expert e, size_t slot) {
-              auto *dst = static_cast<unsigned char *>(weights->data) + slot*bytes;
-              transfer->copy(base + e.id*bytes, dst, bytes);
+          cache(slots, [this, offset](const Copies &copies) {
+              auto send = [&](std::size_t slot, const void *source) {
+                  auto *dst = static_cast<unsigned char *>(weights->data) + slot*bytes;
+                  transfer->copy(source, dst, bytes);
+              };
+              if (transfer->file) {
+                  transfer->file->fetch(copies, offset, bytes, io, send);
+              } else {
+                  for (auto item : copies) send(item.slot, base + item.key.id*bytes);
+              }
           }, transfer->queue) {
         require(weights->nb[2] == bytes, "expert storage stride changed");
         storage.allocate(backend);
@@ -130,6 +140,7 @@ public:
     void reset() {
         cache.reset();
         stats = {};
+        io = {};
     }
 
     void run(ggml_tensor *dst, const Json *table, int budget) {
@@ -195,12 +206,20 @@ public:
         auto begin = Clock::now();
         cache.drain();
         const double drain = std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
-        return {{"calls",stats.calls},{"tiles",stats.tiles},{"distinct",stats.distinct},
+        Json result = {{"calls",stats.calls},{"tiles",stats.tiles},{"distinct",stats.distinct},
                 {"demand",stats.demand},{"issued",stats.issued},{"slot_wait_us",stats.wait_us},
                 {"prefetch_ready",stats.ready},{"prefetch_pending",stats.pending},
                 {"prefetch_unused",stats.issued-stats.ready-stats.pending},
                 {"drain_us",drain},{"weight_bytes",(stats.demand+stats.issued)*bytes},
                 {"bytes_per_expert",bytes},{"weight_cache_bytes",bytes*cache.capacity()}};
+        if (transfer->file) {
+            result["dram_hits"] = io.dram_hits;
+            result["file_experts"] = io.file_experts;
+            result["file_reads"] = io.file_reads;
+            result["file_bytes"] = io.file_bytes;
+            result["read_us"] = io.read_us;
+        }
+        return result;
     }
 };
 
@@ -218,8 +237,12 @@ inline void print_layout(const char *path) {
     Json sizes = Json::object();
     for (int il = 0; il < 40; ++il) {
         auto *w = ggml_get_tensor(ctx.get(), down_name(il).c_str());
-        if (w && w->ne[2] == 256 && w->ne[3] == 1)
-            sizes[std::to_string(il)] = w->nb[2];
+        if (!w || w->ne[2] != 256 || w->ne[3] != 1) continue;
+        const auto id = gguf_find_tensor(file.get(), down_name(il).c_str());
+        require(id >= 0 && gguf_get_tensor_size(file.get(), id) == 256*w->nb[2],
+                "unexpected expert tensor size");
+        const auto offset = gguf_get_data_offset(file.get()) + gguf_get_tensor_offset(file.get(), id);
+        sizes[std::to_string(il)] = {{"bytes_per_expert", w->nb[2]}, {"offset", offset}};
     }
     std::puts(sizes.dump().c_str());
 }
@@ -228,6 +251,7 @@ struct Layer {
     int id;
     int slots;
     size_t bytes;
+    std::uint64_t offset;
     Json ranking;
     std::unique_ptr<Projection> projection;
     bool draft = false;
@@ -258,7 +282,7 @@ class Session {
                         "expected plain CPU expert weights");
                 require(!s.multi || w->nb[2] == layer.bytes, "GGUF expert stride mismatch");
                 layer.projection = std::make_unique<Projection>(
-                    s.gpu, w, layer.id, layer.slots, s.lane);
+                    s.gpu, w, layer.id, layer.slots, s.lane, layer.offset);
             }
             const auto *table = layer.draft && s.budget ? &layer.ranking : nullptr;
             layer.projection->run(dst, table, s.budget);
@@ -291,7 +315,8 @@ public:
                 remaining -= slots * bytes;
                 largest = std::max(largest, bytes);
             }
-            Layer layer{il, slots, bytes, budget ? row.at("ranking") : Json{}, nullptr};
+            const auto offset = cfg.contains("file") ? row.at("offset").get<std::uint64_t>() : 0;
+            Layer layer{il, slots, bytes, offset, budget ? row.at("ranking") : Json{}, nullptr};
             require(layers.emplace(down_name(il), std::move(layer)).second, "duplicate layer");
         };
         if (multi) {
@@ -302,6 +327,11 @@ public:
         require(!layers.empty(), "empty layer selection");
         cuda_check(cudaSetDevice(0));
         if (multi) lane = std::make_shared<Transfer>(largest);
+        if (cfg.contains("file")) {
+            require(multi, "file cache needs a GGUF layout");
+            lane->file = std::make_unique<FileCache>(cfg.at("file").get<std::string>(),
+                cfg.at("dram_bytes").get<size_t>(), cfg.at("read_bytes").get<size_t>());
+        }
         gpu = ggml_backend_init_by_name("CUDA0", nullptr);
         require(gpu != nullptr, "CUDA0 unavailable");
         active = this;
@@ -321,6 +351,7 @@ public:
         if (!active) return;
         for (auto &[_, layer] : active->layers)
             if (layer.projection) layer.projection->reset();
+        if (active->lane && active->lane->file) active->lane->file->reset();
     }
     static void begin_round(bool speculative) {
         if (!active) return;

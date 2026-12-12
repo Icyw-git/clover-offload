@@ -47,6 +47,16 @@ def runner(command, env, **kwargs):
                         weight_cache_bytes=size * row["slots"],
                         weight_bytes=size * 10,
                     )
+                    if "file" in cfg:
+                        hits = 3 if cfg["dram_bytes"] >= size else 0
+                        reads = 10 - hits
+                        d["stage"][str(row["layer"])].update(
+                            file_bytes=reads * size,
+                            file_reads=reads,
+                            file_experts=reads,
+                            dram_hits=hits,
+                            read_us=50,
+                        )
             else:
                 d["stage"] = dict(stat, weight_cache_bytes=100 * cfg["slots"])
         path.write_text("".join(json.dumps(d) + "\n" for d in rows))
@@ -143,10 +153,15 @@ class Stage(unittest.TestCase):
         with self.assertRaises(SystemExit):
             stage.summarize(self.out)
 
-    def multi(self):
-        layout = json.dumps({"0": 32768, "6": 65536})
+    def multi(self, *args):
+        layout = json.dumps(
+            {
+                "0": {"bytes_per_expert": 32768, "offset": 4096},
+                "6": {"bytes_per_expert": 65536, "offset": 9000000},
+            }
+        )
         with patch.object(subprocess, "check_output", return_value=layout):
-            self.launch("--layers", "6", "0", "--cache-mib", "2", "--with-ar")
+            self.launch("--layers", "6", "0", "--cache-mib", "2", "--with-ar", *args)
 
     def test_multi_budget_and_pairs(self):
         self.multi()
@@ -167,6 +182,38 @@ class Stage(unittest.TestCase):
         self.assertEqual(float(totals["demand"]["weight_bytes"]), 2 * 10 * (32768 + 65536))
         self.assertEqual(float(totals["prefetch"]["issued"]), 4)
         self.assertEqual(float(totals["ar"]["calls"]), 8)
+
+    def test_file_tiers(self):
+        self.multi("--dram-mib", "1", "--read-kib", "256")
+        cfg = stage.read(self.out / "demand.json")
+        self.assertEqual(cfg["dram_bytes"], 2**20)
+        control = stage.read(self.out / "mapped.json")
+        self.assertNotIn("file", control)
+        self.assertEqual(cfg["layers"], control["layers"])
+        self.assertEqual(cfg["layers"][1]["offset"], 9000000)
+        with (self.out / "stage_summary.csv").open() as f:
+            rows = {r["group"]: r for r in csv.DictReader(f)}
+        self.assertEqual(float(rows["ar"]["dram_hit_rate"]), 0.3)
+        self.assertEqual(float(rows["demand"]["file_bytes"]), 2 * 7 * (32768 + 65536))
+        self.change("demand", lambda d: d["stage"]["0"].update(file_reads=0))
+        with self.assertRaisesRegex(ValueError, "accounting"):
+            stage.summarize(self.out)
+
+    def test_mapped_traffic_mismatch(self):
+        self.multi("--dram-mib", "1")
+        self.change("mapped", lambda d: d["stage"]["0"].update(demand=11, weight_bytes=11 * 32768))
+        with self.assertRaises(SystemExit):
+            stage.summarize(self.out)
+        with (self.out / "stage_comparison.csv").open() as f:
+            pair = next(r for r in csv.DictReader(f) if r["base"] == "mapped")
+        self.assertEqual(pair["load_mismatches"], "1")
+        self.assertEqual(pair["speedup"], "")
+
+    def test_zero_host_cache(self):
+        self.multi("--dram-mib", "0", "--read-kib", "0")
+        self.change("prefetch", lambda d: d["stage"]["6"].update(file_reads=9))
+        with self.assertRaisesRegex(ValueError, "accounting"):
+            stage.summarize(self.out)
 
     def test_multi_coverage(self):
         self.multi()

@@ -99,7 +99,13 @@ find_package(Threads REQUIRED)
 set_property(TARGET llama-speculative-self APPEND PROPERTY LINK_LIBRARIES CUDA::cudart Threads::Threads)
 """
     )
-    for header in ("expert_cache.h", "routed_batch.h", "ggml_stage.h", "stage_check.h"):
+    for header in (
+        "expert_cache.h",
+        "file_cache.h",
+        "routed_batch.h",
+        "ggml_stage.h",
+        "stage_check.h",
+    ):
         shutil.copyfile(Path(__file__).parent / "native" / header, example / header)
     runner.write_text(patched, encoding="utf-8")
     cpu.write_text(dispatch, encoding="utf-8")

@@ -69,7 +69,9 @@ def multi_configs(args, trace):
     layout = json.loads(raw)
     if any(str(il) not in layout for il in trace):
         raise ValueError("Selected down projection missing from GGUF layout")
-    sizes = {il: layout[str(il)] for il in trace}
+    if any(not isinstance(layout[str(il)], dict) for il in trace):
+        raise ValueError("Rebuild the v6 runner to export GGUF offsets")
+    sizes = {il: layout[str(il)]["bytes_per_expert"] for il in trace}
     plan = allocation.allocate(trace, sizes, args.cache_mib * 2**20)
     if args.budget > min(plan.tuned.values()):
         raise ValueError("Prefetch budget exceeds the smallest tuned layer cache")
@@ -85,6 +87,7 @@ def multi_configs(args, trace):
                 layer=il,
                 slots=n,
                 bytes_per_expert=sizes[il],
+                offset=layout[str(il)]["offset"],
                 ranking=ranking[il] if name == "prefetch" else {},
             )
             for il, n in slots.items()
@@ -92,10 +95,23 @@ def multi_configs(args, trace):
         configs[name] = dict(
             layers=rows, cache_bytes=plan.limit, budget=args.budget if name == "prefetch" else 0
         )
+        if args.dram_mib is not None:
+            configs[name].update(
+                file=str(args.model.resolve()),
+                dram_bytes=args.dram_mib * 2**20,
+                read_bytes=args.read_kib * 1024,
+            )
+    if args.dram_mib is not None:
+        # Same CUDA path and slots as demand, with the original GGML weight buffer.
+        configs["mapped"] = dict(
+            layers=configs["demand"]["layers"], cache_bytes=plan.limit, budget=0
+        )
     return configs, plan
 
 
 def launch(args):
+    if args.dram_mib is not None and (not args.layers or args.dram_mib < 0 or args.read_kib < 0):
+        raise ValueError("File staging requires --layers and nonnegative DRAM and read limits")
     if args.layers:
         layers = allocation.selected_layers(args.layers)
         if not args.cache_mib or args.cache_mib <= 0 or args.budget < 1:
@@ -136,6 +152,8 @@ def launch(args):
         configs, plan = multi_configs(args, events)
         meta["cache_bytes"] = plan.limit
         meta["allocation"] = list(plan.rows())
+        if args.dram_mib is not None:
+            meta.update(dram_bytes=args.dram_mib * 2**20, read_bytes=args.read_kib * 1024)
     else:
         ranking = allocation.ranking(events[args.layer])
         configs = {
@@ -204,6 +222,25 @@ def validate(record, name, slots, data):
     return data
 
 
+FILE_METRICS = ("dram_hits", "file_experts", "file_reads", "file_bytes", "read_us")
+
+
+def check_storage(meta, row):
+    if not all(k in row for k in FILE_METRICS):
+        raise ValueError("Missing file cache counters")
+    size = row["bytes_per_expert"]
+    hits, loads, reads = row["dram_hits"], row["file_experts"], row["file_reads"]
+    per_read = max(1, meta["read_bytes"] // size)
+    if (
+        min(row[k] for k in FILE_METRICS) < 0
+        or hits + loads != row["issued"] + row["demand"]
+        or (size > meta["dram_bytes"] and hits)
+        or not reads <= loads <= reads * per_read
+        or row["file_bytes"] != size * loads
+    ):
+        raise ValueError("Inconsistent file cache accounting")
+
+
 def layer_results(meta, record, name):
     data = record.get("stage")
     if name == "cpu" or "allocation" not in meta:
@@ -220,6 +257,10 @@ def layer_results(meta, record, name):
         row = validate(record, name, slots, data[str(il)])
         if row["bytes_per_expert"] != cfg["bytes_per_expert"]:
             raise ValueError(f"Layer {il}: mismatched expert stride")
+        if "dram_bytes" in meta and name != "mapped":
+            check_storage(meta, row)
+        elif "file_bytes" in row:
+            raise ValueError("Unexpected file reads in a memory-only arm")
         rows[il] = row
     if sum(r["weight_cache_bytes"] for r in rows.values()) > meta["cache_bytes"]:
         raise ValueError("Global expert cache budget exceeded")
@@ -230,6 +271,8 @@ def summarize(root):
     meta = read(root / "manifest.json")
     requests = read(root / "requests.json")
     raw, details, by_layer = {}, [], []
+    load_counts = {}
+    file_metrics = FILE_METRICS if "dram_bytes" in meta else ()
     totals = defaultdict(lambda: defaultdict(float))
     for run in meta["runs"]:
         name = run["name"]
@@ -238,12 +281,18 @@ def summarize(root):
             idx = d["dataset_index"]
             key = run["rep"], idx
             raw[name, key] = (d["tokens"], d["accepted_lengths"])
+            if name in ("mapped", "demand"):
+                load_counts[name, key] = {il: stat["demand"] for il, stat in stats.items() if stat}
             decoded = len(d["tokens"]) - 1
             elapsed = d["times"][-1] - d["times"][0]
             row = dict(group=name, rep=run["rep"], index=idx, decoded=decoded, decode_s=elapsed)
             for il, stat in stats.items():
                 if stat:
-                    by_layer.append(dict(group=name, rep=run["rep"], index=idx, layer=il, **stat))
+                    metrics = dict.fromkeys(file_metrics)
+                    metrics.update(stat)
+                    by_layer.append(
+                        dict(group=name, rep=run["rep"], index=idx, layer=il, **metrics)
+                    )
             for col in (
                 "calls",
                 "tiles",
@@ -256,6 +305,7 @@ def summarize(root):
                 "weight_bytes",
                 "slot_wait_us",
                 "drain_us",
+                *file_metrics,
             ):
                 row[col] = sum(stat.get(col, 0) for stat in stats.values())
                 totals[name][col] += row[col]
@@ -277,6 +327,17 @@ def summarize(root):
                 ),
             )
         )
+        if file_metrics:
+            write_rows[-1].update(
+                dram_hit_rate=report.ratio(
+                    counts["dram_hits"], counts["file_experts"] + counts["dram_hits"]
+                ),
+                file_bytes_per_token=(
+                    report.ratio(counts["file_bytes"], counts["tokens"])
+                    if name not in ("cpu", "mapped")
+                    else None
+                ),
+            )
     report.write_csv(root / "stage_requests.csv", details)
     report.write_csv(root / "stage_summary.csv", write_rows)
     if by_layer:
@@ -286,6 +347,8 @@ def summarize(root):
     pairs = [("cpu", "demand"), ("demand", "prefetch")]
     if "uniform" in totals:
         pairs.append(("uniform", "demand"))
+    if "mapped" in totals:
+        pairs.append(("mapped", "demand"))
     if "ar" in totals:
         pairs.append(("ar", "demand"))
     for base, candidate in pairs:
@@ -293,8 +356,14 @@ def summarize(root):
         fields = 1 if base == "ar" else 2
         mismatch = [k for k in keys if raw[base, k][:fields] != raw[candidate, k][:fields]]
         a, b = totals[base], totals[candidate]
+        load_mismatches = (
+            sum(load_counts[base, k] != load_counts[candidate, k] for k in keys)
+            if base == "mapped"
+            else 0
+        )
         valid = bool(
             not mismatch
+            and not load_mismatches
             and a["seconds"]
             and b["seconds"]
             and b["calls"]
@@ -306,6 +375,7 @@ def summarize(root):
                 candidate=candidate,
                 valid=valid,
                 mismatches=len(mismatch),
+                load_mismatches=load_mismatches,
                 first_difference=mismatch[0] if mismatch else None,
                 speedup=a["seconds"] / b["seconds"] if valid else None,
                 weight_byte_ratio=(
@@ -339,6 +409,15 @@ def main():
     group.add_argument("--layer", type=int)
     group.add_argument("--layers", nargs="+", help="Layer indices or all")
     r.add_argument("--cache-mib", type=int, help="Global expert payload budget for --layers")
+    r.add_argument(
+        "--dram-mib", type=int, help="Read from GGUF with a global DRAM cache. Zero bypasses DRAM."
+    )
+    r.add_argument(
+        "--read-kib",
+        type=int,
+        default=4096,
+        help="Max contiguous read, rounded down to whole experts. Zero disables merging.",
+    )
     r.add_argument("--slots", type=int)
     r.add_argument("--budget", type=int, default=2)
     r.add_argument("--width", type=int, default=8)

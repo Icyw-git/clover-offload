@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml_stage.h"
+#include <sstream>
 
 namespace clover::stage {
 
@@ -67,7 +68,23 @@ inline void self_test() {
         require(p.stats.demand == 16 && p.stats.ready + p.stats.pending == 2,
                 "failed to reuse prefetched weights");
     }
-    std::puts("Clover CUDA projection check passed (FP32, layer isolation, eviction and prefetch reuse)");
+    {
+        // Force device eviction and reuse the first eight host entries.
+        auto lane = std::make_shared<Transfer>(w->nb[2]);
+        std::string blob = "prefix";
+        blob.append(reinterpret_cast<const char *>(weights), ggml_nbytes(w));
+        lane->file = std::make_unique<FileCache>(
+            std::make_unique<std::istringstream>(blob), 16*w->nb[2], 4*w->nb[2]);
+        Projection p(gpu.get(), w, 0, 8, lane, 6);
+        routes[0] = 24;
+        routes[1] = 29;
+        p.run(y, nullptr, 0);
+        check(weights, output);
+        const auto stats = p.finish();
+        require(stats.at("file_reads") == 4 && stats.at("dram_hits") == 8,
+                "file staging did not reuse the host cache");
+    }
+    std::puts("Clover CUDA projection check passed (FP32, isolation, prefetch and file staging)");
 }
 
 } // namespace clover::stage

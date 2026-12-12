@@ -35,31 +35,30 @@ struct RoutedBatch {
 
     RoutedBatch(ExpertCache &cache, int layer, const int32_t *ids, int size) {
         // Protect all hits before a miss can evict a required expert.
+        bool touched[256]{};
+        std::vector<Expert> missing;
         for (int j = 0; j < size; ++j) {
             const int id = ids[j];
-            if (pins.at(id)) continue;
-            pins.at(id) = cache.resident({layer, id});
+            auto &pin = pins.at(id);
+            if (touched[id]) continue;
+            touched[id] = true;
+            ++distinct;
+            pin = cache.resident({layer, id});
+            if (!pin) missing.push_back({layer, id});
             if (pins[id] && cache.claim_prefetch(pins[id])) {
                 if (pins[id]->complete()) ++ready;
                 else ++pending;
             }
         }
-        bool touched[256]{};
+        demands = static_cast<int>(missing.size());
+        cache.demand(missing);
         remapped.reserve(size);
         for (int j = 0; j < size; ++j) {
             const int id = ids[j];
-            if (!touched[id]) {
-                touched[id] = true;
-                ++distinct;
-                if (!pins[id]) ++demands;
-                auto lease = cache.acquire({layer, id});
-                if (!lease) {
-                    // An unrelated speculative copy may still own the last free slot.
-                    cache.drain();
-                    lease = cache.acquire({layer, id});
-                    if (!lease) throw std::logic_error("batch exceeds available cache slots");
-                }
-                pins[id] = std::move(lease);
+            // Restore recency in route order after reserving all misses together.
+            if (touched[id]) {
+                touched[id] = false;
+                pins[id] = cache.acquire({layer, id});
             }
             remapped.push_back(static_cast<int32_t>(pins[id]->index));
         }

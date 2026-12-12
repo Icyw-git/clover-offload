@@ -68,6 +68,19 @@ def ranking(events):
     return model.ranking_table()
 
 
+def tiles(ids, slots):
+    """Yield first-use-ordered expert IDs for each maximal whole-token tile."""
+    batch = {}
+    for i in range(0, len(ids), 8):
+        token = ids[i : i + 8]
+        if len(batch) + len(set(token).difference(batch)) > slots:
+            yield tuple(batch)
+            batch.clear()
+        batch.update(dict.fromkeys(token))
+    if batch:
+        yield tuple(batch)
+
+
 def demand_loads(events, slots):
     """Mirror batch_tokens and RoutedBatch. Distinct IDs touch LRU in first-use order."""
     if slots < 8:
@@ -79,16 +92,7 @@ def demand_loads(events, slots):
         if idx != previous:
             cache.clear()
             previous = idx
-        start = 0
-        while start < len(ids):
-            end = start
-            batch = {}
-            while end < len(ids):
-                token = ids[end : end + 8]
-                if len(batch) + len(set(token).difference(batch)) > slots:
-                    break
-                batch.update(dict.fromkeys(token))
-                end += 8
+        for batch in tiles(ids, slots):
             # Remove all hits before eviction, so no missing ID can evict a pinned hit.
             before = len(cache)
             for e in batch:
@@ -96,8 +100,7 @@ def demand_loads(events, slots):
             loads += len(batch) - (before - len(cache))
             while len(cache) + len(batch) > slots:
                 cache.pop(next(iter(cache)))
-            cache.update(batch)
-            start = end
+            cache.update(dict.fromkeys(batch))
     return loads
 
 

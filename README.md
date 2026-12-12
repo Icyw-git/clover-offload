@@ -1,5 +1,59 @@
 # Clover 单卡推理实验
 
+## v6 文件读取、DRAM 缓存与 GPU 专家槽位
+
+这一版研究同一组 top-8 路由在不同调度粒度下需要读取多少权重。提供可在无 GPU 机器运行的文件回放，以及接入 dllm.cpp 的实验性 C++ 路径。后者仍只接管选中层解码期的专家下投影。
+
+### 本机复现
+
+Python 3.11+，下面三条命令只用标准库。在项目根目录运行，输出请使用新目录。
+
+```bash
+python -B -m unittest discover -s tests
+python -B io_replay.py --out runs/io-check
+python -B io_replay.py --out runs/io-five --seed 19 20 21 22 23 --repeats 8
+```
+
+每个种子生成一个 32 MiB 临时二进制文件，包含第 0、12 层的合成张量，每层 256 个专家，每个 64 KiB。文件在输出目录所在卷创建，回放结束后清理。每轮包括一次草稿路由和一次验证路由，共 12 轮。设备缓存由 CPU 对象模拟，每层 32 个槽位，主机缓存跨层共享 6 MiB。单次合并最多 1 MiB，跳过不连续的 ID。每批先保护命中权重，异步提交缺失列表，在后台读取时整理待淘汰的槽位，然后等待数据。没有模拟计算延迟或 GPU 带宽。
+
+所有分组使用完全相同的层、位置和路由顺序。token 组把同一层内的路由拆成单个位置，block 组可同时看到 8 个位置并按容量分批。二者都逐专家读。merged 在 block 的基础上合并相邻的缺失权重，no_dram 在 merged 的基础上将 DRAM 容量设为 0。这个对照仅隔离访问粒度，真实 AR 的层间顺序、接受率及重放成本需另用 --with-ar 评测。
+
+计时前逐批用 BLAKE2b 校验权重，计时期间核对传输计数。各组共用相同的 readinto 和逐专家复制逻辑，每次从空应用缓存启动，组间轮换执行顺序。没有清空系统页缓存，验证阶段还会预热文件。file_reads 统计应用读取调用，file_bytes 是这些调用返回的字节数，两者均不可等同于物理 SSD 读数。
+
+### 本机合成回放结果
+
+examples/v6/io_summary.csv 汇总 5 个种子，每个种子文件夹包含 manifest.json、8 轮 runs.csv 和 summary.csv。表内次数及数据量取每个种子一次回放的均值，时间先取各种子的中位数，再对种子取平均。
+
+| 分组 | 模拟设备加载次数 | 文件读取次数 | 读取 MiB | 回放时间 ms |
+|---|---:|---:|---:|---:|
+| token | 597.4 | 338.8 | 21.1750 | 65.22 |
+| block | 500.4 | 223.0 | 13.9375 | 27.79 |
+| merged | 500.4 | 163.8 | 13.9375 | 26.17 |
+| no_dram | 500.4 | 348.6 | 31.2750 | 52.68 |
+
+按各组均值计算，block 相比 token 少读 34.18% 的文件字节。merged 相比 block 减少 26.55% 的读取调用，字节数保持不变。merged 相比 no_dram 少读 55.44% 的文件字节。此处耗时还包含 Python 线程调度、缓存维护和内存复制。不能据此推断真实模型吞吐、SSD 带宽或端到端加速比。
+
+### Linux 单卡接入
+
+先按 v3 说明安装依赖，准备同一份 GGUF 和真实轨迹。已有 v3 构建和路径时跳过第一条 Python 命令。v6 更改了 --clover-layout 输出，需重新构建独立目录。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+python deploy.py all --fetch --smoke --out runs/check-v3
+python stage.py build --checkout build-clover/stage-v6
+python stage.py run --checkout build-clover/stage-v6 --routes runs/check-v3/routes \
+    --layers 0 1 --cache-mib 128 --dram-mib 256 --read-kib 4096 \
+    --width 8 --budget 2 --with-ar --smoke --out runs/check-v6
+python stage.py report runs/check-v6
+```
+
+1. --cache-mib 约束 GPU 专家权重有效载荷，--dram-mib 约束全局 DRAM LRU 的驻留权重。省略 --dram-mib 沿用 v5 的原始内存路径，设为 0 走文件读取并跳过 DRAM 缓存。--read-kib 限制一次合并的字节数，最少读取一个完整专家，设为 0 禁用合并。它不会把单个专家拆成多次读取。
+2. --clover-layout 从单文件 GGUF 数据区基址和张量偏移计算绝对地址，用 GGML 的量化步长定位专家。仅处理连续的 256 专家张量。每批 GPU 缺失只提交一个共享队列任务，先处理 DRAM 命中，再按文件地址合并读取，按原槽位写回。复制线程串行执行文件读取、锁页中转及 CUDA 复制，批内共用一个完成信号。预取有机会与前台计算重叠，未验证实际重叠率。
+3. mapped 组和 demand 组共用 GPU 槽位分配与计算路径。前者使用 GGML 的原权重缓冲，后者显式读取文件。两者的逐层加载次数、token、接受长度不匹配时不报告该对加速比。随后看 uniform 对 demand、demand 对 prefetch 和 ar 对 demand。六组正式评测建议 --repeats 6，并切换到完整轨迹。避免跨组调整上下文、线程数或模型。
+4. stage_layers.csv 逐层记录 dram_hits、file_experts、file_reads、file_bytes 和 read_us。每层检查 dram_hits + file_experts 等于 demand + issued。read_us 只含文件定位与读取，可能已经包含在 slot_wait_us 中，二者不能直接相加。stage_summary.csv 另含 dram_hit_rate 和 file_bytes_per_token。cpu 和 mapped 没有走显式文件路径，相关计数的零值不代表进程没有文件访问。
+
+**边界**：原模型仍由 dllm.cpp 加载，预填充等步骤可以触碰原权重映射。应用缓存上限不约束原映射、系统页缓存、合并读缓冲、锁页中转区、KV 或计算图。尚未实现整个模型的常驻内存控制。本机已验证 Python 文件回放与静态检查，C++ 检查采用真实 GGML/GGUF 头文件和 CUDA 接口声明替身。MinGW 因系统 DLL 重定位错误无法启动，原生测试、量化模型和 CUDA 自检均待验证。
+
 ## v5 多层专家缓存与全局预算
 
 本版在 v4 基础上增加多个下投影层同时参与搬运的实验。默认单层参数仍可使用。全局预算只覆盖选中层的专家下投影权重有效载荷，不能直接当作显卡总显存。KV、图缓冲、激活、分配器开销和其他权重要另留空间。门投影和上投影未接管。分配在评测前固定，请求间清空缓存。每层有独立的槽位、LRU 和草稿预测表，所有层共享一个 FIFO 复制线程、一条 CUDA 流和一块按最大专家尺寸分配的锁页缓冲。

@@ -1,0 +1,19 @@
+{
+  "out": "runs\\v6-fixed\\20",
+  "seed": 20,
+  "rounds": 12,
+  "repeats": 8,
+  "width": 8,
+  "slots": 32,
+  "expert_kib": 64,
+  "dram_mib": 6,
+  "read_kib": 1024,
+  "layers": [
+    0,
+    12
+  ],
+  "synthetic": true,
+  "os_page_cache": true,
+  "device": "CPU reference",
+  "verified": true
+}

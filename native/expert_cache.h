@@ -83,11 +83,25 @@ struct Slot {
 // Keep a lease until the last kernel using this slot has completed.
 using Lease = std::shared_ptr<const Slot>;
 
+struct Copy {
+    Expert key;
+    std::size_t slot;
+};
+using Copies = std::vector<Copy>;
+
 class ExpertCache {
 public:
     using Loader = std::function<void(Expert, std::size_t)>;
 
+    using BatchLoader = std::function<void(const Copies &)>;
+
     ExpertCache(std::size_t capacity, Loader loader,
+                std::shared_ptr<CopyQueue> worker = std::make_shared<CopyQueue>())
+        : ExpertCache(capacity, [fn = std::move(loader)](const Copies &copies) {
+              for (const auto &item : copies) fn(item.key, item.slot);
+          }, std::move(worker)) {}
+
+    ExpertCache(std::size_t capacity, BatchLoader loader,
                 std::shared_ptr<CopyQueue> worker = std::make_shared<CopyQueue>())
         : limit(capacity), load(std::move(loader)), speculative(capacity), queue(std::move(worker)) {
         if (!capacity) throw std::invalid_argument("cache requires at least one slot");
@@ -133,39 +147,61 @@ public:
             std::rotate(found, found + 1, slots.end());
             return slots.back();
         }
-        std::size_t index = slots.size();
-        if (index == limit) {
-            auto victim = std::find_if(slots.begin(), slots.end(), [](const Lease &s) {
-                return s.use_count() == 1 && s->complete();
-            });
-            if (victim == slots.end()) return {};
-            index = (*victim)->wait(); // propagate failed speculative transfers too
-            slots.erase(victim);
-        }
-        speculative[index] = false;
-        auto slot = std::make_shared<Slot>(Slot{key, index, {}});
-        slot->ready = queue->submit([this, key, index] { load(key, index); });
-        slots.push_back(std::move(slot));
+        if (!fill({key}, false)) return {};
         return slots.back();
     }
 
-    // Inputs are already ranked. Only new transfers spend the budget.
+    // Call after pinning all hits. The absent keys must be unique.
+    void demand(const std::vector<Expert> &missing) {
+        if (missing.empty()) return;
+        const auto available = limit - slots.size() + std::count_if(
+            slots.begin(), slots.end(), [](const Lease &s) {
+                return s.use_count() == 1 && s->complete();
+            });
+        if (available < missing.size()) drain();
+        if (fill(missing, false) != missing.size())
+            throw std::logic_error("batch exceeds available cache slots");
+    }
+
     std::size_t prefetch(const std::vector<Expert> &ranked, std::size_t budget) {
-        std::vector<Lease> issued;
+        std::vector<Expert> selected;
         for (auto key : ranked) {
-            if (issued.size() == budget) break;
-            if (resident(key)) continue;
-            auto lease = acquire(key);
-            if (!lease) break;
-            speculative[lease->index] = true;
-            issued.push_back(std::move(lease));
+            if (selected.size() == budget) break;
+            if (!resident(key) && std::find(selected.begin(), selected.end(), key) == selected.end())
+                selected.push_back(key);
         }
-        return issued.size();
+        return fill(selected, true);
     }
 
 private:
+    // One queue job and one fence per batch. Never overwrite a leased or unfinished slot.
+    std::size_t fill(const std::vector<Expert> &keys, bool prediction) {
+        if (keys.empty()) return 0;
+        Copies copies;
+        copies.reserve(keys.size());
+        for (auto key : keys) {
+            if (slots.size() + copies.size() >= limit) {
+                auto victim = std::find_if(slots.begin(), slots.end(), [](const Lease &s) {
+                    return s.use_count() == 1 && s->complete();
+                });
+                if (victim == slots.end()) break;
+                copies.push_back({key, (*victim)->wait()});
+                slots.erase(victim);
+            } else {
+                copies.push_back({key, slots.size() + copies.size()});
+            }
+        }
+        if (copies.empty()) return 0;
+        auto ready = queue->submit([this, copies] { load(copies); });
+        for (const auto &copy : copies) {
+            speculative[copy.slot] = prediction;
+            slots.push_back(std::make_shared<Slot>(Slot{copy.key, copy.slot, ready}));
+        }
+        return copies.size();
+    }
+
     std::size_t limit;
-    Loader load;
+    BatchLoader load;
     std::vector<unsigned char> speculative;
     std::vector<Lease> slots; // LRU at front. Small, fixed-size per-layer working sets.
     std::shared_ptr<CopyQueue> queue;
