@@ -12,6 +12,29 @@ python -m unittest discover -s tests -v
 
 测试用合成输出与模拟路由覆盖四组对照、分歧、缺行、回滚和逐层统计。这里没有真实 Clover 性能数据。30 条自编输入按数学、代码、对话交替排列，用于系统实验，不能当作标准准确率评测集。
 
+### 无 GPU 跑完整示例
+
+在解压后的 clover-offload 目录运行。demo.py 和 replay.py 只用标准库，画图时另装 matplotlib。每次生成示例请使用新目录。
+
+```bash
+python demo.py runs/demo
+python -m pip install "matplotlib>=3.7"
+python charts.py runs/demo
+```
+
+示例固定随机种子，包含 AR 和宽度 8 两组**合成路由**。每组 9 条请求，前 6 条只用于校准，后 3 条用于回放。每请求 16 个新增输出位置，40 层、逐位置 top-8。自推测的 3 轮分别接受 3、7、3 个候选，部分接受时包含重放。为检查文件接口，示例用位置序号填充时间戳，禁止用于测速。图中的热点、层间差异和耗时由人工规则生成，不能据此推断真实模型加速。
+
+用同一批路由改变条件。--output 单独保存统计，省略时会刷新源目录中的 CSV 和 simulation.json。改参数后请重新画图。
+
+```bash
+python replay.py runs/demo --warm-start --capacity 8 16 32 64 128 --bandwidth-gbps 16 --output runs/link16
+python charts.py runs/link16
+python replay.py runs/demo --warm-start --prefetch 0 --output runs/no-prefetch
+python tests/test_sweep.py runs/grid
+```
+
+最后一条命令会在新目录内生成 8、16、24、32 GB/s × 两种初始状态 × 五档容量的回放结果，校验传输计数和时间守恒，合并输出 sweep.csv。压缩包 examples 中的示例图对应 24 GB/s、热门集合初始化。
+
 ## 实验机准备
 
 在 Linux + CUDA 上从本目录执行。已有模型可用 --model 指定 GGUF 绝对路径，已有引擎可用 --runner 指定可执行文件。建议首轮只暴露一张卡。
@@ -73,14 +96,47 @@ python instrument.py dllm-trace
 cmake -S dllm-trace -B dllm-trace/build -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_UI=OFF -DGGML_CUDA=ON
 cmake --build dllm-trace/build --parallel 8 --target llama-speculative-self
 python bench.py run --trace --runner dllm-trace/build/bin/llama-speculative-self --requests short.json --out runs/routes --repeats 1 --warmup 0
-python replay.py runs/routes --calibration 6 --capacity 64 128 192
+python replay.py runs/routes --calibration 6 --capacity 64 128 192 --warm-start
+python charts.py runs/routes
 ```
 
 采集器在解码阶段用 GGML 回调读取专家 down projection 的路由索引，按轮次写入 routes.jsonl。回调会产生同步开销，采集轮次不用于测速。每个轮头包含请求序号和轮次，随后每行记录一层的 [层号, 每位置专家列表]。解析器根据 runner 的 accepted_lengths 和 rollback 区分起草、验证和必要的重放。要求每次完整前向都有 40 层且每位置选择 8 个专家，缺少任何一层会报错。若后端融合隐藏了这些算子，需调整采集位置。首次上卡请先核对采集前后输出 token 一致。
 
 - layers.csv 给出每层每阶段的平均专家并集大小、每个不同专家服务的平均路由次数、验证专家被同轮草稿覆盖的比例。覆盖率按层集合交集之和除以相应验证集合大小之和。
-- cache.csv 比较固定热门、LRU 与按当前前向访问频次保留专家三种策略。前 6 条有效请求校准热门集合，剩余请求用于回放。静态集合预驻留，动态缓存每条请求冷启动。容量按每层路由专家个数给出，层内一次前向对相同专家只计一次需求。忽略 prefill 和共享专家，统计包含重放。
-- misses_per_token 是模拟未命中次数除以真实解码输出数。它没有建模具体传输带宽、DMA 重叠、SSD 页缓存或 CPU 计算。高覆盖率不代表新增预取有效，下一步应测实际缺失、及时到达率和不可隐藏的等待。先对齐计时与采集的输出，再比较跨组结果。
+- cache.csv 以实验组、重复编号、每层容量和策略为单位计数。simulation.json 保存参数与来源。层内一次前向只对不同专家计一次需求，统计包含重放，不计 prefill、共享专家与初始驻留开销。
+
+## 策略与校准
+
+校准阶段只读前 --calibration 条非预热请求，测试阶段冻结统计量。静态集合常驻。指定 --warm-start 会让动态组在每条请求开始时使用同一热门集合，省略时动态组冷启动。比较策略时应固定初始化方式。AR 只跑前三种策略。
+
+| 策略 | 行为 |
+|---|---|
+| static | 按校准集逐层统计路由频次，固定高频专家 |
+| lru | 每次前向后按位置访问顺序更新最近使用记录 |
+| frequency | 当前前向内多次访问的专家优先保留，相同频次按最近使用排序 |
+| retain | 起草后按下一次验证可能用到的概率保留已可用专家，不发起额外搬运 |
+| prefetch | 在 retain 基础上预取预测的新增专家，每层最多 --prefetch 个 |
+| bounded | 再限制预取数，使这些复制能在当前层的起草计算期间完成 |
+
+对起草集合内的专家，用校准集中同层同时参与验证的次数估计复用概率，采用加一平滑。对集合外的专家，以本轮起草中最常用的专家为条件，估计其验证阶段新增概率，并用两个先验样本向该层平均值收缩。当前草稿和缓存之外的候选才允许预取。若满载，候选分数需高于被替换者。平分时优先保留原有专家。上述三种草稿策略在验证和重放后都执行 LRU。
+
+## 传输模型与读数
+
+对所有路由统一假设缺失的专家权重从 DRAM 上传 GPU。即使采集组叫 cpu，这里测算的也是该路由下假设的权重搬运开销。独立的持续缓存按每层专家槽位限额，当前层工作区和传输暂存空间另计且不模拟容量。所有层共享单条先进先出复制队列。预取在本层按需传输完成后发出，立刻预留缓存槽位，允许与当前层计算重叠。未完成的副本若被使用，只等剩余时间。错误预取也可能阻塞后续传输，请求结束时计入排空时间。
+
+单次复制耗时（微秒）等于 setup_us + expert_bytes / (1000 × bandwidth_gbps)，带宽单位为十进制 GB/s。默认每专家 786432 字节、24 GB/s、每次启动 2 微秒，AR、起草、验证和重放每层分别为 20、45、55、25 微秒，最多预取 4 个专家。**全部是可替换的假设参数**。运行 python replay.py --help 查看参数。上卡后需用实际专家大小、有效带宽与独立测得的分阶段计算耗时校准。本模型未覆盖 CPU 专家计算、SSD、激活、KV、预测开销、跨请求复用或拷贝与计算的带宽竞争。
+
+| 字段 | 解释 |
+|---|---|
+| misses_per_token | 每个新增输出的按需传输数，已发出的预取不重复计入 |
+| bytes_per_token | 每个新增输出的全部传输字节，包含错误预取 |
+| timely / late / unused | 同层验证开始时已完成、仍需等待、当次验证未使用的预取数，三者之和为 prefetches |
+| wasted_bytes | 当次验证未使用的预取字节，之后仍可能命中 |
+| stall_ms_per_token | 每个新增输出无法隐藏的模拟传输等待，包括排队 |
+| overlap_ms_per_token | 每个新增输出由计算覆盖的传输服务时间 |
+| modeled_ms_per_token | 每个新增输出的假设计算时间与模拟等待之和 |
+
+解读时先比较 retain 和 lru，再比较 prefetch、bounded 和 retain。用 --prefetch 0 时后三者应一致。若按需传输下降而等待上升，要检查错误预取、替换和排队。先对齐计时与采集的实际输出，再比较不同运行组。
 
 ## 代码
 
@@ -88,4 +144,6 @@ python replay.py runs/routes --calibration 6 --capacity 64 128 192
 - report.py 校验配对结果和统计时延。
 - instrument.py 和 route_trace.h 为可选的 C++ 采集层。
 - replay.py 顺序读取轨迹，保留有限大小的逐层缓存。
-- tests/test_bench.py 包含无硬件测试。
+- offload.py 负责预测、复制队列与耗时统计。
+- demo.py 生成合成输入，charts.py 按组和重复编号输出图表。
+- tests 目录包含基准、轨迹处理和传输模型测试。
