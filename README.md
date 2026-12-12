@@ -1,5 +1,64 @@
 # Clover 单卡推理实验
 
+## v5 多层专家缓存与全局预算
+
+本版在 v4 基础上增加多个下投影层同时参与搬运的实验。默认单层参数仍可使用。全局预算只覆盖选中层的专家下投影权重有效载荷，不能直接当作显卡总显存。KV、图缓冲、激活、分配器开销和其他权重要另留空间。门投影和上投影未接管。分配在评测前固定，请求间清空缓存。每层有独立的槽位、LRU 和草稿预测表，所有层共享一个 FIFO 复制线程、一条 CUDA 流和一块按最大专家尺寸分配的锁页缓冲。
+
+### 无 GPU 复现
+
+Python 3.11+ 可运行测试和合成回放，最后的画图命令需要 matplotlib。以下命令在包内项目根目录用 Bash 执行。每次选择新的输出目录。
+
+```bash
+python -m unittest discover -s tests
+python stage.py build --plan
+for seed in 19 20 21 22 23; do
+    python demo.py "runs/demo-seed-$seed" --seed "$seed"
+    python allocation.py "runs/demo-seed-$seed" --out "runs/v5-seed-$seed"
+done
+python plot_allocation.py runs/v5-seed-{19,20,21,22,23} --out runs/v5-report
+```
+
+examples/v5 下有全部种子的汇总、逐层明细和对照图。合成器采用 40 层、256 个专家、top-8 和宽度 8，每个种子有 6 条校准请求和 3 条留出请求。每条请求有 3 轮，接受长度固定为 3、7、3。每个专家按 786432 字节估算。合成器特意让各层路由的随机部分具有不同的取值范围，因此这些数据只能检查策略行为。没有加载真实模型，也没有测量速度。
+
+| 权重缓存上限 MiB | 留出集平均少搬运 | 5 个种子的范围 |
+|---:|---:|---:|
+| 240 | 0.00% | 0.00% 至 0.00% |
+| 480 | 1.99% | 1.80% 至 2.18% |
+| 720 | 1.56% | 1.30% 至 1.86% |
+| 960 | 0.21% | −0.10% 至 0.48% |
+| 1440 | 0.72% | 0.52% 至 0.96% |
+| 1920 | 1.11% | 0.97% 至 1.30% |
+| 2880 | 1.03% | 0.88% 至 1.13% |
+| 3840 | 0.00% | 0.00% 至 0.00% |
+
+每个种子的节省比例等于 1 减去按路由分配的留出搬运量与均分搬运量的比值，再取算术平均。240 MiB 刚好满足每层 8 个槽位。960 MiB 的种子 22 多搬了约 0.10%，说明校准期节省不保证在留出请求上复现。预算档位和模拟权重大小可通过 --cache-mib 和 --expert-bytes 改动。多次运行汇总时保持各次设置一致。
+
+### 分配算法
+
+1. 从 v3 首轮 CPU MoE 固定宽度路由提取校准请求。每层独立回放草稿、验证和必要的重放，按请求冷启动。每批容纳尽量多的完整 token，先保护命中槽位，再按首次访问顺序更新 LRU。
+2. uniform 按槽位轮流均分，最后一轮按层号分配剩余可用容量。每层至少 8 个、至多 256 个槽。实际各层权重字节数可以不同。
+3. demand 使用多选背包动态规划，在同一字节上限下最小化校准期间按需搬运的总字节数。每层候选为 8 的倍数，额外包含均分值和可行上限。相同代价优先接近均分。只保证在候选集合内对校准目标最优。实际占用可能低于上限，检查 allocation.csv 的两列 cache_bytes。没有使用留出路由做分配。
+4. prefetch 复用 demand 的层容量，每层每轮的预取上限由 --budget 给出。ar 也复用 demand 的容量。两者均不参与训练分配器。
+
+### Linux 单卡实验
+
+先按 v3 说明配置依赖，只有缺少 v3 轨迹时才执行第一条 Python 命令。如果 v4 已经编译过，请为 v5 选择新目录。以下从两层短跑开始。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+python deploy.py all --fetch --smoke --out runs/check-v3
+python stage.py build --checkout build-clover/stage-v5
+python stage.py run --checkout build-clover/stage-v5 --routes runs/check-v3/routes \
+    --layers 0 1 --cache-mib 128 --width 8 --budget 2 --with-ar --smoke --out runs/check-v5
+python stage.py report runs/check-v5
+```
+
+build 自动执行 FP32 自检，其中两个投影共用传输队列，专家编号相同、权重符号相反。run 调用 --clover-layout 读取 GGUF 张量元数据，无需为此加载权重。运行时核验实际层号、权重步长、每层投影调用次数、预取计数和字节上限。CPU 组不走缓存，其他组记录逐请求逐层的 stage_layers.csv。若层未命中补丁或程序检测到错配，先查看对应 runner.log。两层通过后可试 4 层、8 层和 --layers all，结合实际权重步长调整预算。用 --repeats 5 平衡含 AR 的五组顺序，正式实验请切换到完整 v3 路由并去掉 --smoke。
+
+先看 stage_comparison.csv 的 uniform 对 demand，再看 demand 对 prefetch 和 ar 对 demand。对照两列槽位完全一致时只能检查计时噪声。若没有空槽可预取，对应比较无效，其他有效配对仍会写出。单看字节数无法推断 GPU 加速比，尤其要关注分批次数和等待时间是否增加。
+
+本机测试覆盖 Python 流程、合成对照和 C++ 静态检查。静态检查使用 GGML 与 GGUF 头文件和 CUDA 声明替身，原生编译、GPU 自检、真实路由及吞吐均待硬件验证。
+
 ## v4 单层专家搬运与预取
 
 本版要回答两个问题。对同一层的专家下投影，把权重从主机搬到 GPU 计算能否抵消传输开销？在计算路径相同的前提下，利用草稿路由预取能否缩短解码时间？

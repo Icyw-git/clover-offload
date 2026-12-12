@@ -23,7 +23,7 @@ def runner(command, env, **kwargs):
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         for d in rows:
             issued = int(cfg["budget"] > 0)
-            d["stage"] = dict(
+            stat = dict(
                 calls=3 if d["width"] else 2,
                 tiles=3 if d["width"] else 2,
                 distinct=24,
@@ -36,8 +36,19 @@ def runner(command, env, **kwargs):
                 drain_us=2,
                 weight_bytes=1000,
                 bytes_per_expert=100,
-                weight_cache_bytes=100 * cfg["slots"],
             )
+            if "layers" in cfg:
+                d["stage"] = {}
+                for row in cfg["layers"]:
+                    size = row["bytes_per_expert"]
+                    d["stage"][str(row["layer"])] = dict(
+                        stat,
+                        bytes_per_expert=size,
+                        weight_cache_bytes=size * row["slots"],
+                        weight_bytes=size * 10,
+                    )
+            else:
+                d["stage"] = dict(stat, weight_cache_bytes=100 * cfg["slots"])
         path.write_text("".join(json.dumps(d) + "\n" for d in rows))
     return status
 
@@ -132,6 +143,57 @@ class Stage(unittest.TestCase):
         with self.assertRaises(SystemExit):
             stage.summarize(self.out)
 
+    def multi(self):
+        layout = json.dumps({"0": 32768, "6": 65536})
+        with patch.object(subprocess, "check_output", return_value=layout):
+            self.launch("--layers", "6", "0", "--cache-mib", "2", "--with-ar")
+
+    def test_multi_budget_and_pairs(self):
+        self.multi()
+        meta = stage.read(self.out / "manifest.json")
+        self.assertEqual([r["layer"] for r in meta["allocation"]], [0, 6])
+        for policy in ("uniform", "tuned"):
+            used = sum(r[policy + "_cache_bytes"] for r in meta["allocation"])
+            self.assertLessEqual(used, 2**21)
+        with (self.out / "stage_layers.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), 2 * 2 * 4)
+        with (self.out / "stage_comparison.csv").open() as f:
+            self.assertIn(
+                ("uniform", "demand"), [(r["base"], r["candidate"]) for r in csv.DictReader(f)]
+            )
+        with (self.out / "stage_summary.csv").open() as f:
+            totals = {r["group"]: r for r in csv.DictReader(f)}
+        self.assertEqual(float(totals["demand"]["weight_bytes"]), 2 * 10 * (32768 + 65536))
+        self.assertEqual(float(totals["prefetch"]["issued"]), 4)
+        self.assertEqual(float(totals["ar"]["calls"]), 8)
+
+    def test_multi_coverage(self):
+        self.multi()
+        self.change("uniform", lambda d: d["stage"].pop("6"))
+        with self.assertRaisesRegex(ValueError, "layer coverage"):
+            stage.summarize(self.out)
+
+    def test_multi_stride_mismatch(self):
+        self.multi()
+
+        def modify(d):
+            row = d["stage"]["6"]
+            for key in ("bytes_per_expert", "weight_cache_bytes", "weight_bytes"):
+                row[key] *= 2
+
+        self.change("prefetch", modify)
+        with self.assertRaisesRegex(ValueError, "stride"):
+            stage.summarize(self.out)
+
+    def test_multi_limit(self):
+        self.multi()
+        meta = stage.read(self.out / "manifest.json")
+        meta["cache_bytes"] = 1
+        stage.write(self.out / "manifest.json", meta)
+        with self.assertRaisesRegex(ValueError, "Global"):
+            stage.summarize(self.out)
+
     def test_missing_hook(self):
         self.launch()
         self.change("demand", lambda d: d.pop("stage"))
@@ -208,5 +270,6 @@ const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties);
         self.assertIn("params.no_op_offload = true;", code)
         self.assertIn("params.no_extra_bufts = true;", code)
         self.assertIn("--clover-check", code)
+        self.assertIn("--clover-layout", code)
         with self.assertRaises(ValueError):
             stage_patch.patch_runner(code)

@@ -70,6 +70,7 @@ def create(root, seed=19, count=9):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--seed", type=int, default=19)
     args = parser.parse_args()
-    create(args.root)
+    create(args.root, seed=args.seed)
     replay(args.root, 6, [8, 16, 32, 64, 128], warm_start=True)

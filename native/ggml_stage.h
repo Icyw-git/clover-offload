@@ -1,9 +1,10 @@
 #pragma once
 
-// Experimental standalone-runner adapter. One selected CPU MoE down projection,
+// Experimental standalone-runner adapter. Selected CPU MoE down projections,
 // one CUDA device. GGML performs the quantized matmul unchanged.
 #include "routed_batch.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "nlohmann/json.hpp"
@@ -66,6 +67,7 @@ struct Graph {
 };
 
 struct Transfer {
+    std::shared_ptr<CopyQueue> queue = std::make_shared<CopyQueue>();
     cudaStream_t stream{};
     void *pinned = nullptr;
 
@@ -105,20 +107,22 @@ class Projection {
     Arena storage;
     ggml_tensor *weights;
     std::map<int, std::unique_ptr<Graph>> graphs;
-    Transfer transfer;
+    std::shared_ptr<Transfer> transfer;
     ExpertCache cache; // drains its worker before the CUDA resources are destroyed
 
 public:
     Stats stats;
 
-    Projection(ggml_backend_t gpu, const ggml_tensor *src, int il, int slots)
+    Projection(ggml_backend_t gpu, const ggml_tensor *src, int il, int slots,
+               std::shared_ptr<Transfer> lane = {})
         : backend(gpu), base(static_cast<const unsigned char *>(src->data)),
           bytes(src->nb[2]), layer(il),
           weights(ggml_new_tensor_3d(storage.ctx, src->type, src->ne[0], src->ne[1], slots)),
-          transfer(bytes), cache(slots, [this](Expert e, size_t slot) {
+          transfer(lane ? std::move(lane) : std::make_shared<Transfer>(bytes)),
+          cache(slots, [this](Expert e, size_t slot) {
               auto *dst = static_cast<unsigned char *>(weights->data) + slot*bytes;
-              transfer.copy(base + e.id*bytes, dst, bytes);
-          }) {
+              transfer->copy(base + e.id*bytes, dst, bytes);
+          }, transfer->queue) {
         require(weights->nb[2] == bytes, "expert storage stride changed");
         storage.allocate(backend);
     }
@@ -200,35 +204,69 @@ public:
     }
 };
 
+inline std::string down_name(int layer) {
+    return "blk." + std::to_string(layer) + ".ffn_down_exps.weight";
+}
+
+// Read only GGUF metadata. Use GGML's actual quantized row strides.
+inline void print_layout(const char *path) {
+    ggml_context *raw = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> file(
+        gguf_init_from_file(path, {true, &raw}), gguf_free);
+    require(file && raw, "cannot read GGUF tensor metadata");
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(raw, ggml_free);
+    Json sizes = Json::object();
+    for (int il = 0; il < 40; ++il) {
+        auto *w = ggml_get_tensor(ctx.get(), down_name(il).c_str());
+        if (w && w->ne[2] == 256 && w->ne[3] == 1)
+            sizes[std::to_string(il)] = w->nb[2];
+    }
+    std::puts(sizes.dump().c_str());
+}
+
+struct Layer {
+    int id;
+    int slots;
+    size_t bytes;
+    Json ranking;
+    std::unique_ptr<Projection> projection;
+    bool draft = false;
+};
+
 class Session {
     inline static Session *active = nullptr;
-    std::unique_ptr<Projection> projection;
+    std::map<std::string, Layer, std::less<>> layers;
     ggml_backend_t gpu = nullptr;
-    int layer = 0, slots = 0, budget = 0;
-    std::string target;
-    Json table;
+    std::shared_ptr<Transfer> lane;
+    int budget = 0;
     bool decoding = false;
-    bool first_projection = false;
+    bool multi = false;
 
     // All CPU workers take the same branch. Only the leader accesses mutable state.
     static int hook(int ith, ggml_tensor *dst) noexcept {
         auto &s = *active;
+        if (!s.decoding) return 0;
         auto *w = dst->src[0];
-        if (!s.decoding || s.target != w->name) return 0;
+        auto it = s.layers.find(w->name);
+        if (it == s.layers.end()) return 0;
         if (ith != 0) return 1;
+        auto &layer = it->second;
         try {
-            if (!s.projection) {
+            if (!layer.projection) {
                 require(ggml_is_contiguous(w) && w->ne[2] == 256 && w->ne[3] == 1 &&
                         w->buffer && ggml_backend_buffer_is_host(w->buffer),
                         "expected plain CPU expert weights");
-                s.projection = std::make_unique<Projection>(s.gpu, w, s.layer, s.slots);
+                require(!s.multi || w->nb[2] == layer.bytes, "GGUF expert stride mismatch");
+                layer.projection = std::make_unique<Projection>(
+                    s.gpu, w, layer.id, layer.slots, s.lane);
             }
-            s.projection->run(dst, s.first_projection && s.budget ? &s.table : nullptr, s.budget);
-            s.first_projection = false;
+            const auto *table = layer.draft && s.budget ? &layer.ranking : nullptr;
+            layer.projection->run(dst, table, s.budget);
+            layer.draft = false;
             return 1;
         } catch (const std::exception &e) {
-            std::fprintf(stderr, "Clover projection failed: %s\n", e.what());
-            std::abort(); // never unwind through GGML worker threads
+            std::fprintf(stderr, "Clover layer %d failed: %s\n", layer.id, e.what());
+            std::abort();
         }
     }
 
@@ -238,14 +276,32 @@ public:
         if (!config) return;
         std::ifstream in(config);
         Json cfg = Json::parse(in);
-        layer = cfg.at("layer").get<int>();
-        slots = cfg.at("slots").get<int>();
         budget = cfg.at("budget").get<int>();
-        require(layer >= 0 && layer < 40 && slots >= 8 && slots <= 256 && budget >= 0 &&
-                budget <= slots, "bad staging configuration");
-        target = "blk." + std::to_string(layer) + ".ffn_down_exps.weight";
-        if (budget) table = cfg.at("ranking");
+        multi = cfg.contains("layers");
+        size_t remaining = multi ? cfg.at("cache_bytes").get<size_t>() : 0;
+        size_t largest = 0;
+        auto add = [&](const Json &row) {
+            int il = row.at("layer").get<int>();
+            int slots = row.at("slots").get<int>();
+            size_t bytes = multi ? row.at("bytes_per_expert").get<size_t>() : 0;
+            require(il >= 0 && il < 40 && slots >= 8 && slots <= 256 && budget >= 0 &&
+                    budget <= slots, "bad staging configuration");
+            if (multi) {
+                require(bytes && bytes <= remaining / slots, "expert cache budget exceeded");
+                remaining -= slots * bytes;
+                largest = std::max(largest, bytes);
+            }
+            Layer layer{il, slots, bytes, budget ? row.at("ranking") : Json{}, nullptr};
+            require(layers.emplace(down_name(il), std::move(layer)).second, "duplicate layer");
+        };
+        if (multi) {
+            for (const auto &row : cfg.at("layers")) add(row);
+        } else {
+            add(cfg);
+        }
+        require(!layers.empty(), "empty layer selection");
         cuda_check(cudaSetDevice(0));
+        if (multi) lane = std::make_shared<Transfer>(largest);
         gpu = ggml_backend_init_by_name("CUDA0", nullptr);
         require(gpu != nullptr, "CUDA0 unavailable");
         active = this;
@@ -255,24 +311,32 @@ public:
         if (gpu) {
             clover_set_stage(nullptr);
             active = nullptr;
-            projection.reset();
+            layers.clear();
+            lane.reset();
             ggml_backend_free(gpu);
         }
     }
 
     static void begin_request() {
-        if (active && active->projection) active->projection->reset();
+        if (!active) return;
+        for (auto &[_, layer] : active->layers)
+            if (layer.projection) layer.projection->reset();
     }
     static void begin_round(bool speculative) {
         if (!active) return;
-        active->first_projection = speculative;
+        for (auto &[_, layer] : active->layers) layer.draft = speculative;
         active->decoding = true;
     }
     static Json finish_request() {
         if (!active) return nullptr;
         active->decoding = false;
-        if (!active->projection) return nullptr;
-        return active->projection->finish();
+        Json stats = Json::object();
+        for (auto &[_, layer] : active->layers) {
+            if (!layer.projection) continue;
+            if (!active->multi) return layer.projection->finish();
+            stats[std::to_string(layer.id)] = layer.projection->finish();
+        }
+        return stats.empty() ? Json(nullptr) : stats;
     }
 };
 

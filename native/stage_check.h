@@ -28,37 +28,46 @@ inline void self_test() {
     for (int i = 0; i < dim*k*tokens; ++i) input[i] = (i % 7) - 3;
     for (int i = 0; i < k*tokens; ++i) routes[i] = (i/k == 1 ? 128 : 24) + (i*5 % k);
 
-    auto check = [&] {
+    auto check = [&](const float *matrix, const float *result) {
         for (int i = 0; i < k*tokens; ++i) {
             for (int r = 0; r < rows; ++r) {
                 float expected = 0;
                 for (int j = 0; j < dim; ++j)
-                    expected += input[i*dim+j] * weights[(routes[i]*rows+r)*dim+j];
-                require(output[i*rows+r] == expected, "routed GPU result differs from host dot product");
+                    expected += input[i*dim+j] * matrix[(routes[i]*rows+r)*dim+j];
+                require(result[i*rows+r] == expected, "routed GPU result differs from host dot product");
             }
         }
     };
     {
         Projection p(gpu.get(), w, 0, k);
         p.run(y, nullptr, 0);
-        check();
+        check(weights, output);
         require(p.stats.tiles == 3 && p.stats.demand == 24, "unexpected eviction count");
     }
     {
-        Projection p(gpu.get(), w, 0, 18);
+        auto lane = std::make_shared<Transfer>(w->nb[2]);
+        Projection p(gpu.get(), w, 0, 18, lane);
+        auto *w2 = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, rows, 256);
+        auto *matrix = static_cast<float *>(w2->data);
+        for (int i = 0; i < dim*rows*256; ++i) matrix[i] = -weights[i];
+        auto *y2 = ggml_mul_mat_id(ctx.get(), w2, x, ids);
+        Projection other(gpu.get(), w2, 1, 16, lane);
         Json ranking = {{"default", {180, 181}}};
         p.run(y, &ranking, 2);
-        check();
+        check(weights, output);
         require(p.stats.issued == 2 && p.stats.demand == 16, "missing speculative copies");
+        other.run(y2, nullptr, 0);
+        check(matrix, static_cast<float *>(y2->data));
+        require(other.stats.demand == 16, "layers shared cached weights");
         routes[0] = 180;
         routes[1] = 181;
         std::fill_n(output, rows*k*tokens, 0.0f);
         p.run(y, nullptr, 0);
-        check();
+        check(weights, output);
         require(p.stats.demand == 16 && p.stats.ready + p.stats.pending == 2,
                 "failed to reuse prefetched weights");
     }
-    std::puts("Clover CUDA projection check passed (FP32, eviction and prefetch reuse)");
+    std::puts("Clover CUDA projection check passed (FP32, layer isolation, eviction and prefetch reuse)");
 }
 
 } // namespace clover::stage

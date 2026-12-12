@@ -108,6 +108,23 @@ static void pending_test() {
     check(batch.pending == 1 && !batch.ready && !batch.demands, "late copy double counted");
 }
 
+static void shared_queue_test() {
+    auto lane = std::make_shared<CopyQueue>();
+    std::vector<Expert> order;
+    auto record = [&](Expert e, size_t) { order.push_back(e); };
+    ExpertCache a(2, record, lane);
+    {
+        ExpertCache b(1, record, lane);
+        a.prefetch({{1, 7}}, 1);
+        b.acquire({2, 7});
+        // Destruction waits for b, even though a still owns the worker.
+    }
+    check(order == std::vector<Expert>{{1, 7}, {2, 7}}, "cross-layer FIFO or lifetime");
+    check(a.resident({1, 7}) && !a.resident({2, 7}), "layer cache leakage");
+    a.acquire({1, 8})->wait();
+    check(order.size() == 3, "shared copy worker stopped early");
+}
+
 static void width_test() {
     std::vector<WidthCost> costs{{4,100,10,0.9,0,0.9}, {16,150,60,0.8,0,0.9}};
     WidthPolicy fast(costs, 1), slow(costs, 100);
@@ -123,6 +140,7 @@ int main(int argc, char **argv) {
     cache_test();
     projection_test();
     pending_test();
+    shared_queue_test();
     error_test();
     width_test();
     if (argc == 2) {

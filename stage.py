@@ -1,4 +1,4 @@
-"""Paired single-layer GGML experiment using a v3 trace for calibration."""
+"""Paired multi-layer GGML experiment using a v3 trace for calibration."""
 
 import argparse
 from collections import defaultdict
@@ -7,9 +7,8 @@ from pathlib import Path
 import shlex
 import subprocess
 
+import allocation
 import bench
-from offload import DraftPredictor
-import replay
 import report
 import stage_patch
 
@@ -61,50 +60,67 @@ def build(args):
 
 
 def calibrate(root, width, layer, count):
-    meta = read(root / "manifest.json")
-    if not meta["trace"] or meta.get("synthetic") or meta["rollback"]:
-        raise ValueError("Need a real rollback=0 trace from deploy.py")
-    requests = read(root / "requests.json")
-    run = next(
-        (r for r in meta["runs"] if r["cpu"] and r["width"] == width and r["rep"] == 0), None
-    )
-    if not run:
-        raise ValueError(f"Missing CPU MoE calibration trace at width {width}")
-    measured = {
-        d["dataset_index"]: d for d in report.results(root, run, requests, 0, include_warmup=True)
-    }
-    model = DraftPredictor()
-    draft = None
-    for index, _, phase, il, ids in replay.passes(
-        root / run["folder"] / "routes.jsonl", requests, measured
-    ):
-        if index >= count:
-            break
-        if il != layer:
-            continue
-        if phase == "draft":
-            draft = ids
-        elif phase == "verify":
-            model.fit(draft, ids)
-    if not model.pairs:
-        raise ValueError("No matched draft and verify observations in calibration split")
-    heldout = [r for r in requests if r["dataset_index"] >= count]
-    training = {tuple(r["tokens"]) for r in requests if 0 <= r["dataset_index"] < count}
-    if not heldout or any(tuple(r["tokens"]) in training for r in heldout):
-        raise ValueError("Need non-overlapping calibration and held-out requests")
-    return model.ranking_table(), heldout, meta
+    trace, _, test, meta = allocation.observations(root, width, [layer], count)
+    return allocation.ranking(trace[layer]), test, meta
+
+
+def multi_configs(args, trace):
+    raw = subprocess.check_output([str(args.runner), "--clover-layout", str(args.model)], text=True)
+    layout = json.loads(raw)
+    if any(str(il) not in layout for il in trace):
+        raise ValueError("Selected down projection missing from GGUF layout")
+    sizes = {il: layout[str(il)] for il in trace}
+    plan = allocation.allocate(trace, sizes, args.cache_mib * 2**20)
+    if args.budget > min(plan.tuned.values()):
+        raise ValueError("Prefetch budget exceeds the smallest tuned layer cache")
+    ranking = {il: allocation.ranking(events) for il, events in trace.items()}
+    configs = {}
+    for name, slots in [
+        ("uniform", plan.uniform),
+        ("demand", plan.tuned),
+        ("prefetch", plan.tuned),
+    ]:
+        rows = [
+            dict(
+                layer=il,
+                slots=n,
+                bytes_per_expert=sizes[il],
+                ranking=ranking[il] if name == "prefetch" else {},
+            )
+            for il, n in slots.items()
+        ]
+        configs[name] = dict(
+            layers=rows, cache_bytes=plan.limit, budget=args.budget if name == "prefetch" else 0
+        )
+    return configs, plan
 
 
 def launch(args):
-    if not (0 <= args.layer < 40 and 8 <= args.slots <= 256 and 0 < args.budget <= args.slots):
-        raise ValueError("Use a Clover layer 0..39, 8..256 slots and a positive budget <= slots")
+    if args.layers:
+        layers = allocation.selected_layers(args.layers)
+        if not args.cache_mib or args.cache_mib <= 0 or args.budget < 1:
+            raise ValueError("Use positive --cache-mib and positive --budget per layer")
+        if args.slots is not None:
+            raise ValueError("--layers uses --cache-mib instead of --slots")
+    else:
+        if args.cache_mib is not None:
+            raise ValueError("Select --layers for a global cache budget")
+        args.layer = 0 if args.layer is None else args.layer
+        args.slots = 64 if args.slots is None else args.slots
+        if not (0 <= args.layer < 40 and 8 <= args.slots <= 256 and 0 < args.budget <= args.slots):
+            raise ValueError(
+                "Use a Clover layer 0..39, 8..256 slots and a positive budget <= slots"
+            )
+        layers = [args.layer]
     if args.repeats < 1 or args.warmup < 0 or args.calibration < 1:
         raise ValueError("Invalid repetition, warmup or calibration count")
     args.runner = (args.checkout / "build/bin/llama-speculative-self").resolve(strict=True)
     args.trace = False
     args.rollback = 0
     args.requests = args.routes / "requests.json"
-    ranking, test, trace = calibrate(args.routes, args.width, args.layer, args.calibration)
+    events, _, test, trace = allocation.observations(
+        args.routes, args.width, layers, args.calibration
+    )
     meta = bench.metadata(args, args.runner)
     if trace["model_sha256"] != meta["model_sha256"] or trace["commit"] != meta["commit"]:
         raise ValueError("Use the same GGUF and dllm.cpp commit as the trace")
@@ -116,14 +132,23 @@ def launch(args):
         if len(r["tokens"]) + r["request"]["max_tokens"] + args.width - 2 > args.ctx:
             raise ValueError("Increase --ctx to avoid AR fallback near the context boundary")
     warm = [dict(test[i % len(test)], dataset_index=-i - 1) for i in range(args.warmup)]
+    if args.layers:
+        configs, plan = multi_configs(args, events)
+        meta["cache_bytes"] = plan.limit
+        meta["allocation"] = list(plan.rows())
+    else:
+        ranking = allocation.ranking(events[args.layer])
+        configs = {
+            name: dict(layer=args.layer, slots=args.slots, budget=budget, ranking=ranking)
+            for name, budget in (("demand", 0), ("prefetch", args.budget))
+        }
     args.out.mkdir(parents=True)
     write(args.out / "requests.json", warm + test)
-    for name, budget in (("demand", 0), ("prefetch", args.budget)):
-        write(
-            args.out / f"{name}.json",
-            dict(layer=args.layer, slots=args.slots, budget=budget, ranking=ranking),
-        )
-    names = ["cpu", "demand", "prefetch"]
+    if args.layers:
+        report.write_csv(args.out / "allocation.csv", meta["allocation"])
+    for name, config in configs.items():
+        write(args.out / f"{name}.json", config)
+    names = ["cpu", *configs]
     if args.with_ar:
         names.append("ar")
     runs = []
@@ -148,8 +173,7 @@ def launch(args):
     summarize(args.out)
 
 
-def validate(record, name, slots):
-    data = record.get("stage")
+def validate(record, name, slots, data):
     if name == "cpu":
         if data is not None:
             raise ValueError("Unexpected staging in CPU baseline")
@@ -165,7 +189,7 @@ def validate(record, name, slots):
         raise ValueError(
             f"{name}: down projection coverage mismatch, expected {expected}. Check CPU placement and repacking."
         )
-    if name in ("demand", "ar") and data["issued"]:
+    if name != "prefetch" and data["issued"]:
         raise ValueError("Unexpected prefetch in demand-only group")
     outcomes = [data[f"prefetch_{k}"] for k in ("ready", "pending", "unused")]
     if min(outcomes) < 0 or sum(outcomes) != data["issued"]:
@@ -180,21 +204,46 @@ def validate(record, name, slots):
     return data
 
 
+def layer_results(meta, record, name):
+    data = record.get("stage")
+    if name == "cpu" or "allocation" not in meta:
+        return {meta["layer"]: validate(record, name, meta["slots"], data)}
+    plan = meta["allocation"]
+    if not data and len(record["tokens"]) == 1 and not record["accepted_lengths"]:
+        return {}
+    if not data or set(data) != {str(r["layer"]) for r in plan}:
+        raise ValueError(f"{name}: incomplete layer coverage")
+    rows = {}
+    for cfg in plan:
+        il = cfg["layer"]
+        slots = cfg["uniform_slots" if name == "uniform" else "tuned_slots"]
+        row = validate(record, name, slots, data[str(il)])
+        if row["bytes_per_expert"] != cfg["bytes_per_expert"]:
+            raise ValueError(f"Layer {il}: mismatched expert stride")
+        rows[il] = row
+    if sum(r["weight_cache_bytes"] for r in rows.values()) > meta["cache_bytes"]:
+        raise ValueError("Global expert cache budget exceeded")
+    return rows
+
+
 def summarize(root):
     meta = read(root / "manifest.json")
     requests = read(root / "requests.json")
-    raw, details = {}, []
+    raw, details, by_layer = {}, [], []
     totals = defaultdict(lambda: defaultdict(float))
     for run in meta["runs"]:
         name = run["name"]
         for d in report.results(root, run, requests, 0):
-            stat = validate(d, name, meta["slots"])
+            stats = layer_results(meta, d, name)
             idx = d["dataset_index"]
             key = run["rep"], idx
             raw[name, key] = (d["tokens"], d["accepted_lengths"])
             decoded = len(d["tokens"]) - 1
             elapsed = d["times"][-1] - d["times"][0]
             row = dict(group=name, rep=run["rep"], index=idx, decoded=decoded, decode_s=elapsed)
+            for il, stat in stats.items():
+                if stat:
+                    by_layer.append(dict(group=name, rep=run["rep"], index=idx, layer=il, **stat))
             for col in (
                 "calls",
                 "tiles",
@@ -208,7 +257,7 @@ def summarize(root):
                 "slot_wait_us",
                 "drain_us",
             ):
-                row[col] = stat.get(col, 0)
+                row[col] = sum(stat.get(col, 0) for stat in stats.values())
                 totals[name][col] += row[col]
             totals[name]["tokens"] += decoded
             totals[name]["seconds"] += elapsed
@@ -230,9 +279,13 @@ def summarize(root):
         )
     report.write_csv(root / "stage_requests.csv", details)
     report.write_csv(root / "stage_summary.csv", write_rows)
+    if by_layer:
+        report.write_csv(root / "stage_layers.csv", by_layer)
     comparisons = []
     keys = [key for name, key in raw if name == "cpu"]
     pairs = [("cpu", "demand"), ("demand", "prefetch")]
+    if "uniform" in totals:
+        pairs.append(("uniform", "demand"))
     if "ar" in totals:
         pairs.append(("ar", "demand"))
     for base, candidate in pairs:
@@ -282,8 +335,11 @@ def main():
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--checkout", type=Path, default=Path("build-clover/stage"))
     r.add_argument("--model", type=Path, default=Path("models/Clover-35B-A3B-Preview-Q4_0.gguf"))
-    r.add_argument("--layer", type=int, default=0)
-    r.add_argument("--slots", type=int, default=64)
+    group = r.add_mutually_exclusive_group()
+    group.add_argument("--layer", type=int)
+    group.add_argument("--layers", nargs="+", help="Layer indices or all")
+    r.add_argument("--cache-mib", type=int, help="Global expert payload budget for --layers")
+    r.add_argument("--slots", type=int)
     r.add_argument("--budget", type=int, default=2)
     r.add_argument("--width", type=int, default=8)
     r.add_argument("--calibration", type=int, default=6)

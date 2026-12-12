@@ -47,6 +47,8 @@ def patch_runner(source):
     edits = [
         (
             r"^([ \t]*)common_params params;",
+            r'\1if (argc == 3 && std::strcmp(argv[1], "--clover-layout") == 0) {\n'
+            r"\1    clover::stage::print_layout(argv[2]);\n\1    return 0;\n\1}\n"
             r'\1if (argc == 2 && std::strcmp(argv[1], "--clover-check") == 0) {\n'
             r"\1    common_init();\n\1    llama_backend_init();\n"
             r"\1    clover::stage::self_test();\n\1    llama_backend_free();\n"

@@ -87,10 +87,18 @@ class ExpertCache {
 public:
     using Loader = std::function<void(Expert, std::size_t)>;
 
-    ExpertCache(std::size_t capacity, Loader loader)
-        : limit(capacity), load(std::move(loader)), speculative(capacity) {
+    ExpertCache(std::size_t capacity, Loader loader,
+                std::shared_ptr<CopyQueue> worker = std::make_shared<CopyQueue>())
+        : limit(capacity), load(std::move(loader)), speculative(capacity), queue(std::move(worker)) {
         if (!capacity) throw std::invalid_argument("cache requires at least one slot");
         slots.reserve(capacity);
+    }
+
+    ExpertCache(const ExpertCache &) = delete;
+    ExpertCache &operator=(const ExpertCache &) = delete;
+    ~ExpertCache() {
+        // The copy lane may outlive this layer. Jobs capture this cache.
+        for (const auto &slot : slots) slot->ready.wait();
     }
 
     std::size_t capacity() const { return limit; }
@@ -136,7 +144,7 @@ public:
         }
         speculative[index] = false;
         auto slot = std::make_shared<Slot>(Slot{key, index, {}});
-        slot->ready = queue.submit([this, key, index] { load(key, index); });
+        slot->ready = queue->submit([this, key, index] { load(key, index); });
         slots.push_back(std::move(slot));
         return slots.back();
     }
@@ -160,6 +168,6 @@ private:
     Loader load;
     std::vector<unsigned char> speculative;
     std::vector<Lease> slots; // LRU at front. Small, fixed-size per-layer working sets.
-    CopyQueue queue; // Destroy first so outstanding jobs finish before load is destroyed.
+    std::shared_ptr<CopyQueue> queue;
 };
 } // namespace clover
