@@ -58,6 +58,32 @@ def results(root, run, requests, rollback, include_warmup=False):
                 yield d
 
 
+def decode_phases(record, adaptive=False):
+    lengths = record["accepted_lengths"]
+    widths = (
+        [s["width"] for s in record.get("stage_rounds") or []]
+        if adaptive
+        else [record["width"]] * len(lengths)
+    )
+    if any(not 0 <= n < w for n, w in zip(lengths, widths, strict=True)):
+        raise ValueError("Invalid accepted prefix")
+    partial = sum(n + 1 < w for n, w in zip(lengths, widths))
+    # A final speculative step may commit more inputs than the output limit allows.
+    # A short context tail instead falls back to individual AR steps.
+    committed = sum(lengths) + len(lengths)
+    ar = max(0, len(record["tokens"]) - 1 - committed)
+    phases = dict(
+        draft=len(lengths),
+        verify=len(lengths),
+        replay=0 if record.get("rollback") else partial,
+        ar=ar,
+    )
+    if "committed_prefix" in record:
+        if record["committed_prefix"] != record["prompt_tokens"] + committed + ar:
+            raise ValueError("Inconsistent committed KV prefix")
+    return phases
+
+
 def aggregate(rows, gaps):
     count = sum(r["decoded"] for r in rows)
     elapsed = sum(r["decode_s"] for r in rows)

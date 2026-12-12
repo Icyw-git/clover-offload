@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 import report
+import kv_study
 
 
 def prepare(args):
@@ -69,14 +70,14 @@ def metadata(args, runner):
     }
 
 
-def execute(args, directory, width, cpu, profile=None, stage_config=None):
+def execute(args, directory, width, cpu, profile=None, stage_config=None, kv_mode=None):
     directory.mkdir()
     command = [
         str(args.runner.resolve()),
         "-m",
         str(args.model.resolve()),
         "-ngl",
-        "99",
+        "0" if kv_mode else "99",
         "-c",
         str(args.ctx),
         "-t",
@@ -98,6 +99,9 @@ def execute(args, directory, width, cpu, profile=None, stage_config=None):
         "SPEC_SELF_REQUESTS": str((args.out / "requests.json").resolve()),
         "SPEC_SELF_RESULTS": str((directory / "results.jsonl").resolve()),
     }
+    if kv_mode:
+        command += ["--flash-attn", "on", "--no-kv-offload"]
+        settings["CLOVER_KV"] = kv_mode
     if args.trace:
         settings["CLOVER_TRACE"] = str((directory / "routes.jsonl").resolve())
     if stage_config is not None:
@@ -110,6 +114,7 @@ def execute(args, directory, width, cpu, profile=None, stage_config=None):
     )
     env = os.environ.copy()
     for key in (
+        "CLOVER_KV",
         "CLOVER_TRACE",
         "CLOVER_WIDTH_PROFILE",
         "CLOVER_TRANSFER_US",
@@ -142,6 +147,8 @@ def run(args):
                 f"Request {i}: check output budget and context including draft headroom"
             )
     warm = [dict(rows[i % len(rows)], dataset_index=-i - 1) for i in range(args.warmup)]
+    if args.kv and (args.trace or args.adaptive or args.cpu_trace_only):
+        raise ValueError("Use a separate run for the host KV experiment")
     matrix = groups(widths)
     if args.cpu_trace_only:
         if not args.trace:
@@ -154,10 +161,13 @@ def run(args):
         matrix += [("gpu-auto", max(widths), False), ("cpu-auto", max(widths), True)]
     runs = []
     for rep in range(args.repeats):
+        if args.kv:
+            runs.extend(kv_study.schedule(widths, rep))
+            continue
         shift = rep % len(matrix)
         for name, width, cpu in matrix[shift:] + matrix[:shift]:
             runs.append(dict(name=name, width=width, cpu=cpu, rep=rep, folder=f"{rep:02}-{name}"))
-    manifest = dict(widths=widths, runs=runs, trace=args.trace, rollback=args.rollback)
+    manifest = dict(kv=args.kv, widths=widths, runs=runs, trace=args.trace, rollback=args.rollback)
     if not args.dry_run:
         runner = args.runner.resolve(strict=True)
         manifest.update(metadata(args, runner))
@@ -184,12 +194,25 @@ def run(args):
         return
     for entry in runs:
         execute(
-            args, args.out / entry["folder"], entry["width"], entry["cpu"], entry.get("profile")
+            args,
+            args.out / entry["folder"],
+            entry["width"],
+            entry["cpu"],
+            entry.get("profile"),
+            kv_mode=entry.get("kv_mode"),
         )
-    if args.trace:
+    if args.kv:
+        kv_study.summarize(args.out)
+    elif args.trace:
         print("Trace collection only. Use replay.py for analysis.")
     else:
         report.summarize(args.out)
+
+
+def rerun_report(args):
+    manifest = json.loads((args.directory / "manifest.json").read_text(encoding="utf-8"))
+    summarize = kv_study.summarize if manifest.get("kv") else report.summarize
+    summarize(args.directory)
 
 
 def main():
@@ -218,6 +241,9 @@ def main():
         type=Path,
         help="Add adaptive groups using a calibrated profile and adaptive runner",
     )
+    p.add_argument(
+        "--kv", action="store_true", help="Compare CPU KV off, metadata checks and prefetch"
+    )
     p.add_argument("--trace", action="store_true", help="Collect expert routes, exclude timings")
     p.add_argument(
         "--cpu-trace-only", action="store_true", help="Collect CPU MoE block routes only"
@@ -225,7 +251,7 @@ def main():
     p.set_defaults(func=run)
     p = sub.add_parser("report")
     p.add_argument("directory", type=Path)
-    p.set_defaults(func=lambda args: report.summarize(args.directory))
+    p.set_defaults(func=rerun_report)
     args = parser.parse_args()
     args.func(args)
 

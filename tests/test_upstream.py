@@ -1,5 +1,7 @@
-"""Offline integration checks on the five original dllm.cpp files we modify."""
+"""Offline integration checks on the seven original dllm.cpp files we modify."""
 
+from contextlib import redirect_stdout
+import io
 import hashlib
 import json
 from pathlib import Path
@@ -7,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import stage_patch
@@ -41,21 +44,37 @@ class UpstreamPatch(unittest.TestCase):
         body = (preview / stage_patch.STEP).read_text(encoding="utf-8")
         events = [
             "control.draft(",
+            "kv.visit(ctx, control);",
             "llama_set_causal_attn(ctx, false)",
             "llama_set_causal_attn(ctx, true)",
             "checkpoint();",
             "restore(ctx, state, pos);",
             "control.verify();",
+            "kv.visit(ctx, control);",
             "const bool device_selected = self_decode(",
             "control.accept(",
             "if (n + 1 < width)",
+            "restore(ctx, state, pos);",
+            "kv.visit(ctx, control);",
             "common_self_decode(ctx, { block.begin()",
             "control.commit();",
+            "kv.visit(ctx, control);",
         ]
         offset = body.index("control.draft(")
         for event in events:
             offset = body.index(event, offset) + len(event)
 
+        runner = (preview / stage_patch.RUNNER).read_text(encoding="utf-8")
+        self.assertIn("--clover-control-check", runner)
+        self.assertIn("control.ar(pos);", runner)
+        self.assertIn("committed_prefix", runner)
+        self.assertIn("clover::KvProbe kv(", runner)
+        self.assertIn("hinted_bytes", runner)
+        self.assertEqual(runner.count("kv.visit(ctx, control);"), 2)
+        if cpu_control:
+            self.assertNotIn("clover_set_stage", patch.read_text(encoding="utf-8"))
+        else:
+            self.assertIn("step_opt, &penalties, control, kv", runner)
         if not shutil.which("git"):
             self.skipTest("Git needed to apply patches")
         work = root / "upstream"
@@ -81,3 +100,32 @@ class UpstreamPatch(unittest.TestCase):
 
     def test_cuda_staging(self):
         self.check_patch(False)
+
+    def test_commit_audit_preserves_original_decoder(self):
+        def git(cmd, **kwargs):
+            if cmd[-1] == "HEAD":
+                return self.commit
+            revision, path = cmd[-1].split(":", 1)
+            self.assertEqual(revision, self.commit)
+            data = self.files[path]
+            return data.decode() if kwargs.get("text") else data
+
+        with patch.object(stage_patch.subprocess, "check_output", side_effect=git), redirect_stdout(
+            io.StringIO()
+        ):
+            root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "preview"
+            stage_patch.preview(Path("source"), root)
+            self.assertEqual((root / "revision.txt").read_text().strip(), self.commit)
+        runner = self.files[stage_patch.RUNNER].decode()
+        with self.assertRaises(ValueError):
+            stage_patch.check_hooks(
+                runner.replace("common_self_spec_step", "removed"),
+                self.files[stage_patch.CPU].decode(),
+            )
+
+    def test_missing_replay_anchor(self):
+        body = self.files[stage_patch.STEP].decode()
+        with self.assertRaises(ValueError):
+            stage_patch.patch_step(
+                body.replace("common_self_decode(ctx, { block.begin()", "removed(")
+            )

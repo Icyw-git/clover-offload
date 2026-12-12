@@ -1,5 +1,56 @@
 # Clover 单卡推理实验
 
+## v9 在 Clover 的 CPU 注意力缓存上测试 KV 预取
+
+本版在 [dllm.cpp 固定提交](https://github.com/DiffuSpace/dllm.cpp/tree/1a9fed72beb18d69b01f11d8ad5db5c7aa99733f) 上延续单序列实验。两份补丁均包含 KV 功能。没有 GPU 时使用 patches/dllm-control.patch，或者用下方构建命令自动应用它。无需叠加旧补丁。tests/fixtures 现有七份上游源文件，可离线校验哈希和重建补丁。后文 v8 及更早小节保留当时的实验背景。
+
+### 研究问题
+
+在同一块宽和相同生成结果下，提前向 CPU 发出已提交 KV 的缓存行读取提示，能否抵消提示和元数据检查的开销？这次只测试一个明确的方案。每次解码前，对最先使用的全注意力层，从起始位置选取完整、连续的 K 和 V 行，合计最多 32 KiB，按 64 字节步长发出提示。这个预算和窗口位置是实验初值。长上下文中的收益可能很小，甚至可能因额外指令或缓存污染而变慢。
+
+| CLOVER_KV | 位置和范围检查 | 发出提示 | 用途 |
+|---|---|---|---|
+| off（默认） | 关闭 | 关闭 | 同一份二进制的基线 |
+| check | 开启 | 关闭 | 测量元数据检查成本 |
+| prefetch | 开启 | 开启 | 对比附加提示的效果 |
+
+- 每个请求新建 KvProbe，不保存跨轮次的张量地址。Draft、恢复后的 Verify、部分拒绝并恢复后的 Replay、AR 都在进入解码前检查。每次提交还会核对一次元数据。Trim 不产生额外解码。
+- 检查来自 llama_memory_hybrid 的注意力缓存，要求序列 0 的最大位置等于逻辑前缀长度减一、已用槽数等于前缀长度。进一步逐行检查将访问的槽位是否属于序列 0，物理编号是否等于逻辑位置。不会读取或改写循环状态，也没有验证 KV 数值。
+- check 和 prefetch 仅支持单流、主机连续 K/V、非转置 V，条件不满足时会明确报错。实验固定使用 -ngl 0、--no-kv-offload、--flash-attn on。标准 bench.py 运行会清除环境中遗留的 CLOVER_KV。
+- hinted_bytes 是发出提示所覆盖的逻辑字节数。硬件可以忽略提示。这个量不能用来推断缓存命中、实际 DRAM 读取量或 CPU 到 GPU 的传输量。这里没有实现 SSD 读入、GPU KV 搬运或跨层异步流水线。
+
+### 运行与复查
+
+下列命令在本项目目录执行。第一条只需要 Python 3.11+ 和 Git。第二条生成 27 组运行计划，示例输入只有占位 token，仅用于 --dry-run。
+
+```bash
+python -B -m unittest discover -s tests
+python bench.py run --kv --requests examples/kv-plan.json --widths 4 8 --repeats 3 --dry-run --out runs/kv-plan
+```
+
+在有完整上游源码、CMake、C++17 工具链和足够内存的 Linux 机器上，先执行 CPU 构建。构建会自动运行 --clover-control-check，使用上游 llama_kv_cells 检查草稿残留、回滚、空洞、错误序列和请求重置，不加载模型。
+
+```bash
+UPSTREAM=/path/to/dllm.cpp
+git -C "$UPSTREAM" rev-parse HEAD
+python stage.py build --source "$UPSTREAM" --cpu-control --checkout build-clover/control-v9
+```
+
+有模型权重和已分词的 requests.json 后运行。可以复用 bench.py prepare 生成的输入。首次可缩减请求数量和生成长度，并将 --repeats 改为 1。正式实验建议保留至少三轮轮换。若检验另一种回滚方式，使用 --rollback 1 和新的输出目录。
+
+```bash
+python bench.py run --kv --runner build-clover/control-v9/build/bin/llama-speculative-self \
+  --requests requests.json --model models/Clover-35B-A3B-Preview-Q4_0.gguf \
+  --widths 4 8 --warmup 1 --repeats 3 --rollback 0 --out runs/kv-v9
+python bench.py report runs/kv-v9
+```
+
+自动包含宽度 0 的逐 token AR。每个宽度独立比较 off、check、prefetch 三组。每轮轮换启动顺序。预热也检查一致性，计时只使用正式请求首个到最后一个 token 的时间差。任一组缺失、同宽三组 token 或接受长度或提交位置不同、检查次数或提示预算异常、没有实际测试窗口，均不生成新的比较结果。
+
+- kv_pairs.csv 按请求和重复编号记录耗时、窗口数和提示字节。
+- kv_summary.csv 的 speedup_vs_off 是 off 总解码耗时除以 prefetch 总解码耗时。大于 1 才说明相对默认模式有净收益。speedup_vs_check 单独衡量发出提示的影响。如果仅后者大于 1，检查开销可能已抵消收益。不同宽度间不自动判定输出相同。
+- 本机测试使用构造的运行记录。已完成针对实际修改文件的补丁应用和 Clang C++17 静态检查，CUDA 部分使用声明替身。由于 Windows 本机 MinGW 无法启动且没有 CMake 和 GPU，仍未完成完整上游链接、原生自检、真实 Clover 生成或任何性能测量。
+
 ## v8 让 dllm.cpp 的解码阶段直接驱动专家预取
 
 ### 先选一条路径

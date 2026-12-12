@@ -13,6 +13,8 @@ CMAKE = "examples/speculative-self/CMakeLists.txt"
 CPU = "ggml/src/ggml-cpu/ggml-cpu.c"
 STEP = "common/speculative-self.cpp"
 HEADER = "common/speculative-self.h"
+KV_HEADER = "src/llama-kv-cache.h"
+KV_SOURCE = "src/llama-kv-cache.cpp"
 NATIVE = Path(__file__).parent / "native"
 
 
@@ -58,9 +60,16 @@ def patch_header(source):
     if not declaration:
         raise ValueError("Missing common_self_spec_step declaration")
     overload = once(
-        declaration.group(), r"penalties = nullptr\);", "penalties, clover::BlockState & control);"
+        declaration.group(),
+        r"penalties = nullptr\);",
+        "penalties, clover::BlockState & control, clover::KvProbe & kv);",
     )
-    return source.rstrip() + "\n\nnamespace clover { class BlockState; }\n" + overload + "\n"
+    return (
+        source.rstrip()
+        + "\n\nnamespace clover { class BlockState; class KvProbe; }\n"
+        + overload
+        + "\n"
+    )
 
 
 def patch_step(source):
@@ -69,22 +78,30 @@ def patch_step(source):
     def overload(match):
         original = match.group()
         return (
-            original + "\n    clover::BlockState control(pos);\n"
-            "    return common_self_spec_step(ctx, pos, pending, opt, penalties, control);\n}\n\n"
+            original + "\n    clover::BlockState control(pos);\n    clover::KvProbe kv;\n"
+            "    return common_self_spec_step(ctx, pos, pending, opt, penalties, control, kv);\n}\n\n"
             + original.removesuffix(") {")
-            + ", clover::BlockState & control) {"
+            + ", clover::BlockState & control, clover::KvProbe & kv) {"
         )
 
     source = once(source, signature, overload)
     # Enter verify only after the non-causal preview has been discarded.
     for anchor, action in (
-        ("    const int width = opt.width;", "control.draft(pos, width);"),
-        ("    result.draft_s = seconds(t);", "control.verify();"),
+        (
+            "    const int width = opt.width;",
+            "control.draft(pos, width);\n    kv.visit(ctx, control);",
+        ),
+        ("    result.draft_s = seconds(t);", "control.verify();\n    kv.visit(ctx, control);"),
         ("    result.verify_s = seconds(t);", "control.accept(n, opt.rollback);"),
-        ("    result.commit_s = seconds(t);", "control.commit();"),
+        ("    result.commit_s = seconds(t);", "control.commit();\n    kv.visit(ctx, control);"),
     ):
         source = once(source, "^" + re.escape(anchor) + "$", anchor + "\n    " + action)
-    return '#include "block_state.h"\n' + source
+    source = once(
+        source,
+        r"^([ \t]*)common_self_decode\(ctx, \{ block\.begin\(\),",
+        r"\1kv.visit(ctx, control);\n\g<0>",
+    )
+    return '#include "kv_probe.h"\n' + source
 
 
 def patch_control(source):
@@ -92,23 +109,34 @@ def patch_control(source):
         (
             r"^([ \t]*)common_params params;",
             r'\1if (argc == 2 && std::string(argv[1]) == "--clover-control-check") {\n'
-            r"\1    clover::check_block_control();\n\1    return 0;\n\1}\n\g<0>",
+            r"\1    clover::check_block_control();\n\1    clover::check_kv_cells();\n\1    return 0;\n\1}\n\g<0>",
         ),
-        (r"^([ \t]*)bool done = emit\(pending\);", r"\1clover::BlockState control(pos);\n\g<0>"),
-        (r"^([ \t]*)if \(common_self_decode\(ctx, \{ pending \},", r"\1control.ar(pos);\n\g<0>"),
-        (r"^([ \t]*)done = emit\(pending\);", r"\1control.commit();\n\g<0>"),
+        (
+            r"^([ \t]*)bool done = emit\(pending\);",
+            r'\1clover::BlockState control(pos);\n\1clover::KvProbe kv(std::getenv("CLOVER_KV"));\n\g<0>',
+        ),
+        (
+            r"^([ \t]*)if \(common_self_decode\(ctx, \{ pending \},",
+            r"\1control.ar(pos);\n\1kv.visit(ctx, control);\n\g<0>",
+        ),
+        (
+            r"^([ \t]*)done = emit\(pending\);",
+            r"\1control.commit();\n\1kv.visit(ctx, control);\n\g<0>",
+        ),
         (
             r"common_self_spec_step\(ctx, pos, pending, opt, &penalties\);",
-            "common_self_spec_step(ctx, pos, pending, opt, &penalties, control);",
+            "common_self_spec_step(ctx, pos, pending, opt, &penalties, control, kv);",
         ),
         (
             r'^([ \t]*)\{\s*"accepted_lengths"\s*,\s*accepted_lengths\s*\},',
-            r'\1{ "committed_prefix", control.prefix() },\n\g<0>',
+            r'\1{ "committed_prefix", control.prefix() },\n'
+            r'\1{ "kv", {{"mode",kv.mode()}, {"checks",kv.checks}, {"windows",kv.windows},\n'
+            r'\1         {"eligible_bytes",kv.eligible_bytes}, {"hinted_bytes",kv.hinted_bytes()}} },\n\g<0>',
         ),
     ]
     for pattern, replacement in edits:
         source = once(source, pattern, replacement)
-    return '#include "block_check.h"\n' + source
+    return '#include "kv_probe.h"\n#include "block_check.h"\n#include "kv_check.h"\n' + source
 
 
 def patch_runner(source):
@@ -142,11 +170,11 @@ def patch_runner(source):
             r"\1clover::stage::Session::begin_round(control);\n\g<0>",
         ),
         (
-            r"^([ \t]*)const auto round = common_self_spec_step\(ctx, pos, pending, opt, &penalties, control\);",
+            r"^([ \t]*)const auto round = common_self_spec_step\(ctx, pos, pending, opt, &penalties, control, kv\);",
             r"\1clover::stage::Session::begin_round(control);\n"
             r"\1auto step_opt = opt;\n"
             r"\1step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()));\n"
-            r"\1const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties, control);",
+            r"\1const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties, control, kv);",
         ),
         (
             r"^([ \t]*)drafted\s*\+=\s*width\s*-\s*1;",
@@ -163,8 +191,23 @@ def patch_runner(source):
     return '#include "stage_check.h"\n' + source
 
 
+def patch_kv_header(source):
+    return once(
+        source,
+        r"^    uint32_t get_n_stream\(\) const;$",
+        r"\g<0>\n    size_t clover_visit(int prefix, bool hint) const;",
+    )
+
+
+def patch_kv_source(source):
+    if "llama_kv_cache::clover_visit" in source:
+        raise ValueError("KV probe already installed")
+    return source.rstrip() + "\n\n" + (NATIVE / "kv_cache.inc").read_text(encoding="utf-8")
+
+
 def paths(cpu_control):
-    return (RUNNER, STEP, HEADER) if cpu_control else (RUNNER, CMAKE, CPU, STEP, HEADER)
+    runner = (RUNNER,) if cpu_control else (RUNNER, CMAKE, CPU)
+    return (*runner, STEP, HEADER, KV_HEADER, KV_SOURCE)
 
 
 def audit(checkout, cpu_control=False):
@@ -183,6 +226,8 @@ def audit(checkout, cpu_control=False):
         check_hooks(runner, git("show", commit + ":" + CPU))
     patch_step(git("show", commit + ":" + STEP))
     patch_header(git("show", commit + ":" + HEADER))
+    patch_kv_header(git("show", commit + ":" + KV_HEADER))
+    patch_kv_source(git("show", commit + ":" + KV_SOURCE))
     print(f"{commit}  dllm.cpp patch anchors matched (cpu_control={cpu_control})")
     return commit
 
@@ -230,40 +275,50 @@ def check_hooks(runner, cpu):
 
 def install(checkout, cpu_control=False):
     example = checkout / "examples/speculative-self"
-    runner = example / "speculative-self.cpp"
-    cpu = checkout / "ggml/src/ggml-cpu/ggml-cpu.c"
-    cmake = example / "CMakeLists.txt"
-    step = checkout / STEP
-    header = checkout / HEADER
-    patch = patch_control if cpu_control else patch_runner
-    patched = patch(runner.read_text(encoding="utf-8"))
-    body = patch_step(step.read_text(encoding="utf-8"))
-    declaration = patch_header(header.read_text(encoding="utf-8"))
-    shutil.copyfile(NATIVE / "block_state.h", header.with_name("block_state.h"))
-    shutil.copyfile(NATIVE / "block_check.h", example / "block_check.h")
-    header.write_text(declaration, encoding="utf-8", newline="\n")
-    step.write_text(body, encoding="utf-8", newline="\n")
-    runner.write_text(patched, encoding="utf-8", newline="\n")
-    if cpu_control:
-        return
-    dispatch = patch_cpu(cpu.read_text(encoding="utf-8"))
-    build = (
-        cmake.read_text(encoding="utf-8")
+    edits = {
+        RUNNER: patch_control if cpu_control else patch_runner,
+        STEP: patch_step,
+        HEADER: patch_header,
+        KV_HEADER: patch_kv_header,
+        KV_SOURCE: patch_kv_source,
+    }
+    copies = {
+        "block_state.h": checkout / "common",
+        "kv_probe.h": checkout / "common",
+        "kv_window.h": checkout / "src",
+        "block_check.h": example,
+        "kv_check.h": example,
+    }
+    if not cpu_control:
+        edits[CPU] = patch_cpu
+        edits[CMAKE] = patch_cmake
+        for name in (
+            "expert_cache.h",
+            "width_policy.h",
+            "offload_policy.h",
+            "file_cache.h",
+            "routed_batch.h",
+            "ggml_stage.h",
+            "stage_check.h",
+        ):
+            copies[name] = example
+    # Resolve every anchor before modifying the checkout.
+    patched = {
+        checkout / path: edit((checkout / path).read_text(encoding="utf-8"))
+        for path, edit in edits.items()
+    }
+    for path, text in patched.items():
+        path.write_text(text, encoding="utf-8", newline="\n")
+    for name, dest in copies.items():
+        shutil.copyfile(NATIVE / name, dest / name)
+
+
+def patch_cmake(source):
+    return (
+        source
         + """
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
 set_property(TARGET llama-speculative-self APPEND PROPERTY LINK_LIBRARIES CUDA::cudart Threads::Threads)
 """
     )
-    for header in (
-        "expert_cache.h",
-        "width_policy.h",
-        "offload_policy.h",
-        "file_cache.h",
-        "routed_batch.h",
-        "ggml_stage.h",
-        "stage_check.h",
-    ):
-        shutil.copyfile(NATIVE / header, example / header)
-    cpu.write_text(dispatch, encoding="utf-8")
-    cmake.write_text(build, encoding="utf-8")

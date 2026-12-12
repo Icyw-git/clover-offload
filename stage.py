@@ -269,29 +269,9 @@ def validate(record, name, slots, data):
         if data is not None:
             raise ValueError("Unexpected staging in CPU baseline")
         return {}
-    lengths = record["accepted_lengths"]
-    widths = (
-        [s["width"] for s in record.get("stage_rounds") or []]
-        if name == "adaptive"
-        else [record["width"]] * len(lengths)
-    )
-    if any(not 0 <= n < w for n, w in zip(lengths, widths, strict=True)):
-        raise ValueError("Invalid accepted prefix")
-    partial = sum(n + 1 < w for n, w in zip(lengths, widths))
-    # A final speculative step may commit more inputs than the output limit allows.
-    # A short context tail instead falls back to individual AR steps.
-    committed = sum(lengths) + len(lengths)
-    ar = max(0, len(record["tokens"]) - 1 - committed)
-    phases = dict(
-        draft=len(lengths),
-        verify=len(lengths),
-        replay=0 if record.get("rollback") else partial,
-        ar=ar,
-    )
+    phases = report.decode_phases(record, adaptive=name == "adaptive")
     expected = sum(phases.values())
     if "committed_prefix" in record:
-        if record["committed_prefix"] != record["prompt_tokens"] + committed + ar:
-            raise ValueError("Inconsistent committed KV prefix")
         if expected and data and data.get("phases") != phases:
             raise ValueError(f"{name}: decode phase mismatch, expected {phases}")
     if not expected and data is None:

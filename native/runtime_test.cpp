@@ -1,4 +1,5 @@
 #include "block_check.h"
+#include "kv_window.h"
 #include "expert_cache.h"
 #include "file_cache.h"
 #include <sstream>
@@ -12,6 +13,44 @@
 #include <string>
 
 using namespace clover;
+
+struct TestCells {
+    int length;
+    int hole = -1;
+    int shifted = -1;
+    constexpr int seq_pos_max(int) const { return length - 1; }
+    constexpr uint32_t get_used() const { return static_cast<uint32_t>(length); }
+    constexpr bool seq_has(uint32_t i, int seq) const {
+        return seq == 0 && static_cast<int>(i) != hole;
+    }
+    constexpr int pos_get(uint32_t i) const {
+        return static_cast<int>(i) + (static_cast<int>(i) == shifted);
+    }
+};
+
+constexpr bool window_test() {
+    for (int length = 0; length <= 128; ++length) {
+        for (size_t bytes : {256, 1024, 3072, 32768}) {
+            const auto rows = prefix_rows(TestCells{length}, length, bytes);
+            if (rows > static_cast<size_t>(length) || rows * bytes > kv_window_bytes) return false;
+            if (rows != static_cast<size_t>(length) && (rows + 1) * bytes <= kv_window_bytes) return false;
+        }
+    }
+    return true;
+}
+static_assert(window_test(), "KV hint exceeds budget or committed prefix");
+
+static void invalid_window_test() {
+    // Stale draft suffix, missing slot, and a non-identity slot mapping.
+    for (auto cells : {TestCells{11}, TestCells{10, 3}, TestCells{10, -1, 4}}) {
+        try {
+            prefix_rows(cells, 10, 1024);
+        } catch (const std::logic_error &) {
+            continue;
+        }
+        throw std::runtime_error("unsafe KV window accepted");
+    }
+}
 
 constexpr bool offload_test() {
     constexpr OffloadCost narrow{4,.95,100,1000,.5,.5,.01,.01};
@@ -191,6 +230,7 @@ static void width_test() {
 
 int main(int argc, char **argv) {
     check_block_control();
+    invalid_window_test();
     cache_test();
     projection_test();
     pending_test();

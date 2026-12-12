@@ -6,6 +6,8 @@
     "examples/speculative-self/CMakeLists.txt": "6a10ae9c009cdb8ba9d9660a8445a9fab383fc6e",
     "ggml/src/ggml-cpu/ggml-cpu.c": "cd5c61a81879a1e1baa3f42ee602a587da10d1a3",
     "common/speculative-self.cpp": "3d1b6039c256e1c0105ee122b28e731283816a77",
-    "common/speculative-self.h": "ce0b8dc3842e0279c1977dbe2e59cfdc853d62bc"
+    "common/speculative-self.h": "ce0b8dc3842e0279c1977dbe2e59cfdc853d62bc",
+    "src/llama-kv-cache.cpp": "ac11f96c22dd8be2bb5e98f5afdd3107047d4198",
+    "src/llama-kv-cache.h": "649269af6dd4de4836b3d035bacee4bcc47abb0d"
   }
 }

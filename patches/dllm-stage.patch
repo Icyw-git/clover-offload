@@ -67,40 +67,87 @@
 +};
 +
 +} // namespace clover
+--- /dev/null
++++ b/common/kv_probe.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include "block_state.h"
++#include "../src/kv_window.h"
++#include <cstdlib>
++#include <cstring>
++
++namespace clover {
++
++class KvProbe {
++    bool enabled_ = false;
++    bool prefetch_ = false;
++
++public:
++    std::size_t checks = 0, windows = 0, eligible_bytes = 0;
++
++    explicit KvProbe(const char *mode = nullptr) {
++        if (!mode || std::strcmp(mode, "off") == 0) return;
++        prefetch_ = std::strcmp(mode, "prefetch") == 0;
++        if (!prefetch_ && std::strcmp(mode, "check") != 0)
++            throw std::invalid_argument("CLOVER_KV must be off, check or prefetch");
++        enabled_ = true;
++    }
++
++    const char *mode() const { return enabled_ ? (prefetch_ ? "prefetch" : "check") : "off"; }
++    std::size_t hinted_bytes() const { return prefetch_ ? eligible_bytes : 0; }
++
++    void visit(llama_context *ctx, const BlockState &block) {
++        if (!enabled_) return;
++        // After commit only validate metadata. Hint just before an actual decode.
++        const bool decode = block.phase() != Phase::Idle;
++        const auto bytes = visit_kv(ctx, block.prefix(), decode && prefetch_);
++        ++checks;
++        if (decode) {
++            ++windows;
++            eligible_bytes += bytes;
++        }
++    }
++};
++
++} // namespace clover
 --- a/common/speculative-self.cpp
 +++ b/common/speculative-self.cpp
 @@ -1,3 +1,4 @@
-+#include "block_state.h"
++#include "kv_probe.h"
  #include "speculative-self.h"
  #include "speculative-penalty.h"
  #include "common.h"
-@@ -115,10 +116,17 @@
+@@ -115,10 +116,19 @@
  
  self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
                                       const common_self_penalty * penalties) {
 +    clover::BlockState control(pos);
-+    return common_self_spec_step(ctx, pos, pending, opt, penalties, control);
++    clover::KvProbe kv;
++    return common_self_spec_step(ctx, pos, pending, opt, penalties, control, kv);
 +}
 +
 +self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
-+                                     const common_self_penalty * penalties, clover::BlockState & control) {
++                                     const common_self_penalty * penalties, clover::BlockState & control, clover::KvProbe & kv) {
      self_spec_round result;
      const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
      const int nv = llama_vocab_n_tokens(vocab);
      const int width = opt.width;
 +    control.draft(pos, width);
++    kv.visit(ctx, control);
      ggml_logits_selection selected{};
      const bool penalized = penalties && penalties->active(width);
      auto * selection = !opt.exact && width == 16 ? &selected : nullptr;
-@@ -163,6 +171,7 @@
+@@ -163,6 +173,8 @@
          restore(ctx, state, pos);
      }
      result.draft_s = seconds(t);
 +    control.verify();
++    kv.visit(ctx, control);
      t = Clock::now();
      llama_set_n_expert_used(ctx, opt.verify_experts);
      const bool device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries);
-@@ -181,6 +190,7 @@
+@@ -181,6 +193,7 @@
          pending = best(logits(n, false), nv);
      }
      result.verify_s = seconds(t);
@@ -108,11 +155,17 @@
      t = Clock::now();
      // Keep block[0] and the n accepted proposals. Verification evaluated the whole block,
      // so trim the suffix or restore the saved prefix and replay those n + 1 inputs.
-@@ -195,6 +205,7 @@
+@@ -191,10 +204,13 @@
+             }
+         } else {
+             restore(ctx, state, pos);
++            kv.visit(ctx, control);
+             common_self_decode(ctx, { block.begin(), block.begin() + n + 1 }, pos, false);
          }
      }
      result.commit_s = seconds(t);
 +    control.commit();
++    kv.visit(ctx, control);
      result.tokens.assign(block.begin() + 1, block.begin() + n + 1);
      result.tokens.push_back(pending);
      return result;
@@ -123,9 +176,9 @@
  self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
                                       const common_self_penalty * penalties = nullptr);
 +
-+namespace clover { class BlockState; }
++namespace clover { class BlockState; class KvProbe; }
 +self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
-+                                     const common_self_penalty * penalties, clover::BlockState & control);
++                                     const common_self_penalty * penalties, clover::BlockState & control, clover::KvProbe & kv);
 --- /dev/null
 +++ b/examples/speculative-self/block_check.h
 @@ -0,0 +1,53 @@
@@ -972,6 +1025,56 @@
 +} // namespace stage
 +} // namespace clover
 --- /dev/null
++++ b/examples/speculative-self/kv_check.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include "../../src/llama-kv-cells.h"
++#include "../../src/kv_window.h"
++
++namespace clover {
++
++// Exercise the same physical-slot metadata as the cache without loading a model.
++inline void check_kv_cells() {
++    llama_kv_cells cells;
++    cells.resize(16);
++    auto append = [&](int slot, int pos, int seq) {
++        cells.pos_set(slot, pos);
++        cells.seq_add(slot, seq);
++    };
++    auto expect = [&](int prefix, size_t rows) {
++        if (prefix_rows(cells, prefix, 4096) != rows)
++            throw std::runtime_error("wrong KV window length");
++    };
++    auto reject = [&](int prefix) {
++        try {
++            prefix_rows(cells, prefix, 4096);
++        } catch (const std::logic_error &) {
++            return;
++        }
++        throw std::runtime_error("unsafe KV window accepted");
++    };
++
++    expect(0, 0);
++    for (int i = 0; i < 12; ++i) append(i, i, 0);
++    expect(12, 8);
++    reject(5); // preview suffix still present
++    for (int i = 5; i < 12; ++i) cells.seq_rm(i, 0);
++    expect(5, 5);
++    cells.seq_rm(2, 0);
++    append(9, 2, 0);
++    reject(5); // same logical positions, noncontiguous physical rows
++    cells.reset();
++    append(0, 0, 1);
++    append(1, 1, 0);
++    reject(2); // another sequence owns the first slot
++    cells.reset();
++    append(0, 0, 0);
++    expect(1, 1);
++}
++
++} // namespace clover
+--- /dev/null
 +++ b/examples/speculative-self/offload_policy.h
 @@ -0,0 +1,77 @@
 +#pragma once
@@ -1136,13 +1239,15 @@
 +} // namespace clover
 --- a/examples/speculative-self/speculative-self.cpp
 +++ b/examples/speculative-self/speculative-self.cpp
-@@ -1,3 +1,5 @@
+@@ -1,3 +1,7 @@
 +#include "stage_check.h"
++#include "kv_probe.h"
 +#include "block_check.h"
++#include "kv_check.h"
  #include "speculative-self.h"
  #include "speculative-penalty.h"
  #include "arg.h"
-@@ -75,6 +77,7 @@
+@@ -75,6 +79,7 @@
      const bool rollback       = opt.rollback;
      const int  nv             = llama_vocab_n_tokens(vocab);
      auto penalties = common_self_penalty_init(vocab, sampling, opt.penalties);
@@ -1150,26 +1255,29 @@
      llama_memory_clear(llama_get_memory(ctx), true);
      llama_set_causal_attn(ctx, true);
      llama_set_n_expert_used(ctx, 0);
-@@ -107,11 +110,14 @@
+@@ -107,11 +112,16 @@
          text += common_token_to_piece(vocab, t, true);
          return llama_vocab_is_eog(vocab, t) || int(generated.size()) >= limit;
      };
 +    clover::BlockState control(pos);
++    clover::KvProbe kv(std::getenv("CLOVER_KV"));
      bool done = emit(pending);
      while (!done && pos < int(llama_n_ctx_seq(ctx))) {
          if (!width || pos + width > int(llama_n_ctx_seq(ctx))) {
              llama_set_n_expert_used(ctx, width ? verify_experts : 0);
              const bool penalized = penalties.active(1);
 +            control.ar(pos);
++            kv.visit(ctx, control);
 +            clover::stage::Session::begin_round(control);
              if (common_self_decode(ctx, { pending }, pos++, true, width == 0 && !penalized ? selection : nullptr)) {
                  ++gpu_ar;
                  pending = selected.best[0];
-@@ -123,14 +129,19 @@
+@@ -123,14 +133,20 @@
                  }
                  pending = best(logits.data(), nv);
              }
 +            control.commit();
++            kv.visit(ctx, control);
              done = emit(pending);
              continue;
          }
@@ -1177,7 +1285,7 @@
 +        clover::stage::Session::begin_round(control);
 +        auto step_opt = opt;
 +        step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()));
-+        const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties, control);
++        const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties, control, kv);
          const int n = int(round.tokens.size()) - 1;
          accepted_lengths.push_back(n);
          ++rounds;
@@ -1187,22 +1295,25 @@
          accepted += n;
          pos += n + 1;
          gpu_draft += round.gpu_draft;
-@@ -161,6 +172,9 @@
+@@ -161,6 +177,11 @@
          { "gpu_draft", gpu_draft },
          { "gpu_verify", gpu_verify },
          { "gpu_ar", gpu_ar },
 +        { "committed_prefix", control.prefix() },
++        { "kv", {{"mode",kv.mode()}, {"checks",kv.checks}, {"windows",kv.windows},
++                 {"eligible_bytes",kv.eligible_bytes}, {"hinted_bytes",kv.hinted_bytes()}} },
 +        { "stage_rounds", clover::stage::Session::round_log() },
 +        { "stage", clover::stage::Session::finish_request() },
          { "accepted_lengths", accepted_lengths },
          { "drafted", drafted },
          { "accepted", accepted },
-@@ -172,6 +186,21 @@
+@@ -172,6 +193,22 @@
  }
  
  int main(int argc, char ** argv) try {
 +    if (argc == 2 && std::string(argv[1]) == "--clover-control-check") {
 +        clover::check_block_control();
++        clover::check_kv_cells();
 +        return 0;
 +    }
 +    if (argc == 3 && std::strcmp(argv[1], "--clover-layout") == 0) {
@@ -1219,7 +1330,7 @@
      common_params params;
      params.sampling.temp = 0.0f;
      if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI, usage)) {
-@@ -184,6 +213,8 @@
+@@ -184,6 +221,8 @@
      }
      params.sampling.backend_sampling = false;
      params.warmup                    = false;
@@ -1228,7 +1339,7 @@
      common_init();
      llama_backend_init();
      if (opt.rollback) {
-@@ -223,6 +254,7 @@
+@@ -223,6 +262,7 @@
      }
  
      const auto *  vocab = llama_model_get_vocab(model);
@@ -1450,3 +1561,103 @@
              } break;
          case GGML_OP_OUT_PROD:
              {
+--- /dev/null
++++ b/src/kv_window.h
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <stdexcept>
++
++struct llama_context;
++
++namespace clover {
++
++// Experimental cap for K and V combined at the first full-attention layer.
++inline constexpr std::size_t kv_window_bytes = 32 * 1024;
++
++template<class Cells>
++constexpr std::size_t prefix_rows(const Cells &cells, int prefix, std::size_t pair_bytes) {
++    if (cells.seq_pos_max(0) != prefix - 1 || cells.get_used() != static_cast<uint32_t>(prefix))
++        throw std::logic_error("attention KV does not match committed prefix");
++    if (prefix == 0) return 0;
++    const std::size_t limit = kv_window_bytes / pair_bytes;
++    if (!limit) throw std::runtime_error("one KV row exceeds prefetch budget");
++    const auto rows = std::min(static_cast<std::size_t>(prefix), limit);
++    // A logical position need not equal a physical slot. Enable this fast path
++    // only when every row we will touch is dense and belongs to sequence 0.
++    for (uint32_t i = 0; i < rows; ++i) {
++        if (!cells.seq_has(i, 0) || cells.pos_get(i) != static_cast<int>(i))
++            throw std::logic_error("KV window requires contiguous sequence-zero slots");
++    }
++    return rows;
++}
++
++// Defined beside llama_kv_cache. Returns eligible bytes, never a cache-hit count.
++std::size_t visit_kv(llama_context *ctx, int prefix, bool hint);
++
++} // namespace clover
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2517,3 +2517,49 @@
+ void llama_kv_cache_context::set_input_v_rot(ggml_tensor * dst) const {
+     kv->set_input_v_rot(dst);
+ }
++
++// Single-sequence CPU cache experiment for the speculative-self runner.
++#include "llama-memory-hybrid.h"
++#include "kv_window.h"
++
++#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
++#include <xmmintrin.h>
++#endif
++
++static void clover_hint_lines(const void *base, size_t bytes) {
++    const auto *data = static_cast<const char *>(base);
++    for (size_t offset = 0; offset < bytes; offset += 64) {
++#if defined(__GNUC__) || defined(__clang__)
++        __builtin_prefetch(data + offset, 0, 3);
++#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
++        _mm_prefetch(data + offset, _MM_HINT_T0);
++#else
++        throw std::runtime_error("CPU prefetch unavailable on this compiler");
++#endif
++    }
++}
++
++size_t llama_kv_cache::clover_visit(int prefix, bool hint) const {
++    if (v_trans || n_stream != 1 || layers.empty())
++        throw std::runtime_error("KV experiment requires one stream and row-major V (enable flash attention)");
++    const auto *k = layers.front().k;
++    const auto *v = layers.front().v;
++    auto host_rows = [](const ggml_tensor *t) {
++        return t && t->buffer && t->data && ggml_backend_buffer_is_host(t->buffer) && ggml_is_contiguous(t);
++    };
++    if (!host_rows(k) || !host_rows(v))
++        throw std::runtime_error("KV experiment requires contiguous host K and V (disable KV offload)");
++    const size_t pair_bytes = k->nb[1] + v->nb[1];
++    const size_t rows = clover::prefix_rows(v_cells.front(), prefix, pair_bytes);
++    if (hint) {
++        clover_hint_lines(k->data, rows * k->nb[1]);
++        clover_hint_lines(v->data, rows * v->nb[1]);
++    }
++    return rows * pair_bytes;
++}
++
++size_t clover::visit_kv(llama_context *ctx, int prefix, bool hint) {
++    auto *memory = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
++    if (!memory) throw std::runtime_error("KV experiment expects Clover hybrid memory");
++    return memory->get_mem_attn()->clover_visit(prefix, hint);
++}
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -153,6 +153,7 @@
+ 
+     uint32_t get_size()     const;
+     uint32_t get_n_stream() const;
++    size_t clover_visit(int prefix, bool hint) const;
+ 
+     bool get_has_shift() const;
+ 
