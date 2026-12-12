@@ -1,5 +1,49 @@
 # Clover 单卡推理实验
 
+## v3 快速入口
+
+本版提供动态块宽、独立 C++ 专家缓存和复制队列、CUDA 传输自检与 Linux 实验脚本。新实验优先按本节运行。下方保留旧版手动步骤，便于只跑固定宽度或离线回放。
+
+本机无需 GPU 即可检查 Python 流程并预览将执行的命令。Linux 装有支持 C++17 的编译器时，可以另跑 native 阶段做原生线程和缓存测试。
+
+```bash
+python -m unittest discover -s tests -v
+python deploy.py plan --smoke
+python deploy.py native
+```
+
+实验机需要 Linux、Python 3.11+、Git、CMake、C++17、CUDA Toolkit 和支持所选 CUDA 版本的 NVIDIA 驱动。下列命令从项目目录执行。第一次建议只跑短实验。--fetch 显式允许下载缺失的 Q4_0 权重，已有文件时改用 --model /path/to/model.gguf。请先确认模型和构建目录所在分区可用空间。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install transformers huggingface_hub "matplotlib>=3.7"
+export CUDA_VISIBLE_DEVICES=0
+python deploy.py all --fetch --smoke --out runs/check-v3
+python deploy.py run --out runs/full-v3
+```
+
+短实验仍需完整模型加载。默认使用 6 条校准请求、最多 3 条留出请求、32 个输出 token 上限和 1 轮计时。完整实验默认 6 条校准、24 条留出、128 个输出 token 上限、3 轮计时。传入 --requests 时保留文件中的生成长度限制，短实验额外截断至 32。若首次用自定义路径，第二条 run 命令也应传入相同的 --model、--build 及输入参数。
+
+可以先单独运行 python deploy.py build，验证原生组件与 CUDA 后再下载模型。构建脚本会复制两份相同提交的 dllm.cpp，分别装入路由回调和块宽策略。新建构建目录时可用 --source 指定本地 Git 仓库，用 --revision 固定提交。重复构建沿用已有源码，切换版本或升级补丁请指定新的 --build 目录。离线机器可用 --source、--model 和 --requests 指向本地资源，跳过外部下载与分词。每次运行使用新的 --out 路径。
+
+### 读结果
+
+1. build-clover/copy.json 保存固定大小、锁页主存到 GPU 的连续传输有效带宽。--expert-bytes 默认 786432 字节，是示例大小，真实实验应先核实量化后每个专家的字节数。有效带宽含提交开销，回放不再另加启动延迟。
+2. routes 目录保存固定宽度的原始路由、缓存回放和图表。宽度默认为 4、8、16，另加 0 作为 AR 对照。profiles 目录只用校准子集得到每个宽度的代价参数。测速阶段使用 heldout.json，脚本拒绝校准与留出之间重复的 token 化输入。
+3. timing/decisions.csv 记录每次动态选择的宽度和接受数。timing/adaptive.csv 的 ratio_to_best 是动态吞吐量除以同一放置、同一任务下最快的固定分块吞吐量。大于 1 表示超过这组固定候选。AR 对照见 comparison.csv。首轮固定组还会与路由版逐条核对 token 和接受长度，若检查失败，相关结果不能作为性能结论。
+4. 检查各运行目录下的 runner.log，确认实际权重放置和是否发生自动回退。若实验脚本中途停止，保留该目录用于排查，避免只看提前生成的部分汇总。
+
+### 策略的适用范围
+
+widths.py 使用固定宽度轨迹回放每层冷启动 LRU，估计每轮独立专家需求数、命中率和分阶段计算代价。计算耗时采用 offload.Config 中的假设值，隐藏时间默认设为零。每个候选宽度的预测代价等于每轮计算加上未隐藏的传输时间，再除以预计输出 token 数。传输成本按每个未命中专家的假设搬运量和实测带宽推算。当前代理成本适合研究宽度调度，不能解释成 dllm.cpp 已经在动态搬运专家。
+
+native/width_policy.h 对每条请求独立更新接受概率。通过的候选各计一次成功，只把第一次拒绝计为失败，未检查的位置不计入分母。反馈每轮衰减为原来的 0.8，校准先验权重为 8。预计输出用截断的几何级数，包含拒绝后产生的下一个 token，受剩余输出预算限制。命中率是校准估计值，只有接受统计在线更新。当前策略固定使用 greedy 和 rollback=0，动态组不会自动切换到 AR。
+
+native/expert_cache.h 提供单调度线程、单 FIFO 复制线程的原型。acquire 返回可等待的槽位租约，进行中的同一专家只提交一次。释放租约前需保证使用该槽位的计算已完成。缓存不足时返回空租约，由调用方选择回退。prefetch 消费外部排好序的专家列表。native/cuda_check.cu 用合成字节验证异步 H2D、槽位复用和数据完整性，复制线程在每次复制后同步对应流。此缓存尚未接管模型的 MoE 算子。动态块宽补丁独立修改 standalone runner 的逐轮宽度。
+
+本次本机测试范围为 Python 模拟运行、Clang 静态检查与编译期公式断言。Linux 原生线程、真实 CUDA、上游完整编译和 Clover 性能需要实验机验证。
+
 研究问题是同一份模型在 CPU 分担专家计算时，分块自推测相对于逐 token 解码的加速比怎样变化。实验用 [dllm.cpp 的独立运行器](https://github.com/DiffuSpace/dllm.cpp/tree/main/examples/speculative-self)。本目录可独立放在实验机上，测速不需要改上游代码。可选的 C++ 路由采集单独编译。
 
 ## 本机验证

@@ -69,7 +69,7 @@ def metadata(args, runner):
     }
 
 
-def execute(args, directory, width, cpu):
+def execute(args, directory, width, cpu, profile=None):
     directory.mkdir()
     command = [
         str(args.runner.resolve()),
@@ -100,11 +100,15 @@ def execute(args, directory, width, cpu):
     }
     if args.trace:
         settings["CLOVER_TRACE"] = str((directory / "routes.jsonl").resolve())
+    if profile:
+        settings["CLOVER_WIDTH_PROFILE"] = str((args.out / profile).resolve())
+        settings["CLOVER_TRANSFER_US"] = str(args.transfer_us)
     (directory / "command.json").write_text(
         json.dumps({"argv": command, "env": settings}, indent=2), encoding="utf-8"
     )
     env = os.environ.copy()
-    env.pop("CLOVER_TRACE", None)
+    for key in ("CLOVER_TRACE", "CLOVER_WIDTH_PROFILE", "CLOVER_TRANSFER_US"):
+        env.pop(key, None)
     print(directory, flush=True)
     with (directory / "runner.log").open("w") as log:
         subprocess.run(
@@ -132,6 +136,10 @@ def run(args):
             )
     warm = [dict(rows[i % len(rows)], dataset_index=-i - 1) for i in range(args.warmup)]
     matrix = groups(widths)
+    if args.adaptive:
+        if args.trace or args.rollback:
+            raise ValueError("Adaptive runs require a timing build with rollback=0")
+        matrix += [("gpu-auto", max(widths), False), ("cpu-auto", max(widths), True)]
     runs = []
     for rep in range(args.repeats):
         shift = rep % len(matrix)
@@ -142,6 +150,19 @@ def run(args):
         runner = args.runner.resolve(strict=True)
         manifest.update(metadata(args, runner))
     args.out.mkdir(parents=True)
+    if args.adaptive:
+        params = json.loads((args.adaptive / "profile.json").read_text(encoding="utf-8"))
+        if sorted(widths[1:]) != params["widths"]:
+            raise ValueError("Use the same width candidates as the calibration run")
+        if not args.dry_run and params["model_sha256"] != manifest["model_sha256"]:
+            raise ValueError("Calibration model differs from benchmark")
+        args.transfer_us = params["transfer_us"]
+        manifest["adaptive"] = params
+        for place in ("cpu", "gpu"):
+            shutil.copyfile(args.adaptive / f"{place}.tsv", args.out / f"{place}.tsv")
+        for run in runs:
+            if run["name"].endswith("-auto"):
+                run["profile"] = ("cpu" if run["cpu"] else "gpu") + ".tsv"
     (args.out / "requests.json").write_text(json.dumps(warm + rows), encoding="utf-8")
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     if args.dry_run:
@@ -150,7 +171,9 @@ def run(args):
         )
         return
     for entry in runs:
-        execute(args, args.out / entry["folder"], entry["width"], entry["cpu"])
+        execute(
+            args, args.out / entry["folder"], entry["width"], entry["cpu"], entry.get("profile")
+        )
     if args.trace:
         print("Trace collection only. Use replay.py for analysis.")
     else:
@@ -178,6 +201,11 @@ def main():
     p.add_argument("--widths", type=int, nargs="+", choices=range(2, 33), metavar="W", default=[16])
     p.add_argument("--rollback", type=int, choices=[0, 1], default=0)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--adaptive",
+        type=Path,
+        help="Add adaptive groups using a calibrated profile and adaptive runner",
+    )
     p.add_argument("--trace", action="store_true", help="Collect expert routes, exclude timings")
     p.set_defaults(func=run)
     p = sub.add_parser("report")

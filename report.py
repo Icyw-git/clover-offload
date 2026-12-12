@@ -88,10 +88,38 @@ def summarize(root):
         d["dataset_index"]: d["tokens"] for d in results(root, runs[0], requests, meta["rollback"])
     }
     details, buckets, gaps = [], defaultdict(list), defaultdict(list)
+    decisions = []
     for run in runs:
         for d in results(root, run, requests, meta["rollback"]):
             idx, times = d["dataset_index"], d["times"]
             task = by_id[idx]["task"]
+            if run.get("profile"):
+                widths = d.get("round_widths")
+                if (
+                    widths is None
+                    or len(widths) != d["rounds"]
+                    or (not widths and len(d["tokens"]) > 1)
+                    or sum(w - 1 for w in widths) != d["drafted"]
+                ):
+                    raise ValueError(
+                        "Missing or invalid adaptive round log. Check the runner build."
+                    )
+                for rnd, (width, accepted) in enumerate(
+                    zip(widths, d["accepted_lengths"], strict=True)
+                ):
+                    if width not in meta["widths"][1:] or not 0 <= accepted < width:
+                        raise ValueError("Invalid width or accepted length")
+                    decisions.append(
+                        dict(
+                            group=run["name"],
+                            rep=run["rep"],
+                            task=task,
+                            index=idx,
+                            round=rnd,
+                            width=width,
+                            accepted=accepted,
+                        )
+                    )
             row = dict(
                 group=run["name"],
                 rep=run["rep"],
@@ -144,6 +172,32 @@ def summarize(root):
                 )
             )
     write_csv(root / "comparison.csv", comparisons)
+    if decisions:
+        write_csv(root / "decisions.csv", decisions)
+    if "adaptive" in meta:
+        adaptive = []
+        for task in sorted({k[0] for k in summary}):
+            for place in ("gpu", "cpu"):
+                current = summary[task, f"{place}-auto"]
+                fixed = {w: summary[task, f"{place}-{w}"] for w in meta["widths"][1:]}
+                valid = all(
+                    s["tok_s"] and not s["mismatches"]
+                    for s in [current, *fixed.values(), summary[task, f"{place}-0"]]
+                )
+                best = max(fixed, key=lambda w: fixed[w]["tok_s"]) if valid else None
+                adaptive.append(
+                    dict(
+                        task=task,
+                        placement=place,
+                        valid=valid,
+                        best_fixed_width=best,
+                        ratio_to_best=current["tok_s"] / fixed[best]["tok_s"] if valid else None,
+                    )
+                )
+        write_csv(root / "adaptive.csv", adaptive)
+        print((root / "adaptive.csv").read_text(encoding="utf-8"), end="")
+        if any(not r["valid"] for r in adaptive):
+            raise SystemExit("Adaptive comparison failed. Inspect requests.csv.")
     print((root / "comparison.csv").read_text(encoding="utf-8"), end="")
     if any(not c["valid"] for c in comparisons):
         raise SystemExit("Missing comparable timings or token mismatch. Inspect requests.csv.")

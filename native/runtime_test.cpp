@@ -1,0 +1,85 @@
+#include "expert_cache.h"
+#include "width_policy.h"
+
+#include <array>
+#include <atomic>
+#include <iostream>
+#include <string>
+
+using namespace clover;
+
+constexpr bool score_test() {
+    constexpr WidthCost small{4,100,10,0.9,0,0.9}, large{16,150,60,0.8,0,0.9};
+    Feedback h;
+    if (h.cost(large,1,64) >= h.cost(small,1,64)) return false;
+    if (h.cost(large,100,64) <= h.cost(small,100,64)) return false;
+    if (h.cost(large,1,1) <= h.cost(small,1,1)) return false;
+    for (int i=0; i<20; ++i) h.observe(16,0);
+    if (h.cost(large,1,64) <= h.cost(small,1,64)) return false;
+    for (int i=0; i<10; ++i) h.observe(4,3);
+    return h.cost(large,1,64) < h.cost(small,1,64);
+}
+static_assert(score_test(), "width policy feedback or copy cost regression");
+
+static void check(bool ok, const char *message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+static void cache_test() {
+    std::atomic<int> calls{0};
+    std::array<int, 2> memory{};
+    std::promise<void> go;
+    auto gate = go.get_future().share();
+    ExpertCache cache(2, [&](Expert key, std::size_t slot) {
+        gate.wait();
+        ++calls;
+        memory.at(slot) = 1000 * key.layer + key.id;
+    });
+    auto a = cache.acquire({0, 3});
+    auto duplicate = cache.acquire({0, 3});
+    auto b = cache.acquire({1, 3});
+    const bool pending = a == duplicate && !b->complete() && !cache.acquire({0, 4});
+    go.set_value();
+    check(pending, "single-flight or pending protection");
+    check(memory.at(a->wait()) == 3 && memory.at(b->wait()) == 1003 && calls == 2,
+          "layer identity and copy count");
+    check(!cache.acquire({0, 4}), "leased slot evicted");
+    const auto slot = b->index;
+    b.reset();
+    check(cache.prefetch({{0, 3}, {0, 4}, {0, 5}}, 1) == 1, "prefetch budget");
+    auto c = cache.acquire({0, 4});
+    check(c->wait() == slot && memory.at(slot) == 4 && calls == 3, "slot reuse");
+}
+
+static void error_test() {
+    ExpertCache cache(1, [](Expert, std::size_t) { throw std::runtime_error("copy failed"); });
+    try {
+        cache.acquire({0, 1})->wait();
+    } catch (const std::runtime_error &e) {
+        check(std::string(e.what()) == "copy failed", "wrong copy exception");
+        return;
+    }
+    throw std::runtime_error("lost copy failure");
+}
+
+static void width_test() {
+    std::vector<WidthCost> costs{{4,100,10,0.9,0,0.9}, {16,150,60,0.8,0,0.9}};
+    WidthPolicy fast(costs, 1), slow(costs, 100);
+    check(fast.choose(16, 64) == 16 && slow.choose(16, 64) == 4, "bandwidth response");
+    check(fast.choose(16, 1) == 4 && fast.choose(4, 64) == 4, "tail or maximum");
+    for (int i = 0; i < 20; ++i) fast.observe(16, 0);
+    check(fast.choose(16, 64) == 4, "rejection feedback");
+    for (int i = 0; i < 10; ++i) fast.observe(4, 3);
+    check(fast.choose(16, 64) == 16, "recovery");
+}
+
+int main(int argc, char **argv) {
+    cache_test();
+    error_test();
+    width_test();
+    if (argc == 2) {
+        WidthPolicy policy(read_profile(argv[1]), 10);
+        std::cout << "Example width " << policy.choose(32, 128) << '\n';
+    }
+    std::cout << "native checks passed\n";
+}
