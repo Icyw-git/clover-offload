@@ -18,6 +18,7 @@ struct VerifyStats {
 // [0, begin_) passed verification but becomes durable only on commit().
 class BlockState {
     int chunk_;
+    bool adaptive_ = false;
     int begin_ = 0;
     VerifyStats stats_;
     int prefix_;
@@ -38,6 +39,12 @@ public:
         if (chunk < 0 || chunk > 32) throw std::invalid_argument("CLOVER_VERIFY_CHUNK must be 0..32");
     }
 
+    void select_chunk(int chunk) {
+        if (phase_ != Phase::Idle) throw std::logic_error("cannot change a running verifier");
+        chunk_ = chunk;
+        adaptive_ = true;
+    }
+    constexpr int reported_chunk() const { return adaptive_ ? -1 : chunk_; }
     constexpr int chunk() const { return chunk_; }
     constexpr bool segmented() const { return chunk_ > 0 && chunk_ < width_; }
     constexpr int verify_end() const {

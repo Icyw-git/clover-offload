@@ -80,7 +80,7 @@ def execute(
         "-m",
         str(args.model.resolve()),
         "-ngl",
-        "0" if kv_mode or verify_chunk is not None else "99",
+        "0" if kv_mode or (verify_chunk is not None and stage_config is None) else "99",
         "-c",
         str(args.ctx),
         "-t",

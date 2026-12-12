@@ -127,6 +127,7 @@ def patch_step(source):
     for anchor, action in (
         (
             "    const int width = opt.width;",
+            'if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");\n    '
             "control.draft(pos, width);\n    kv.visit(ctx, control);",
         ),
         ("    result.draft_s = seconds(t);", "control.verify();\n    kv.visit(ctx, control);"),
@@ -152,7 +153,6 @@ def patch_control(source):
         (
             r"^([ \t]*)bool done = emit\(pending\);",
             r'\1clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0));\n'
-            r'\1if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");\n'
             r'\1clover::KvProbe kv(std::getenv("CLOVER_KV"));\n\g<0>',
         ),
         (
@@ -170,7 +170,7 @@ def patch_control(source):
         (
             r'^([ \t]*)\{\s*"accepted_lengths"\s*,\s*accepted_lengths\s*\},',
             r'\1{ "committed_prefix", control.prefix() },\n'
-            r'\1{ "verification", {{"chunk",control.chunk()}, {"calls",control.stats().calls},\n'
+            r'\1{ "verification", {{"chunk",control.reported_chunk()}, {"calls",control.stats().calls},\n'
             r'\1     {"rows",control.stats().rows}, {"replay_rows",control.stats().replay_rows},\n'
             r'\1     {"trimmed_rows",control.stats().trimmed_rows}} },\n'
             r'\1{ "kv", {{"mode",kv.mode()}, {"checks",kv.checks}, {"windows",kv.windows},\n'
@@ -216,7 +216,7 @@ def patch_runner(source):
             r"^([ \t]*)const auto round = common_self_spec_step\(ctx, pos, pending, opt, &penalties, control, kv\);",
             r"\1clover::stage::Session::begin_round(control);\n"
             r"\1auto step_opt = opt;\n"
-            r"\1step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()));\n"
+            r"\1step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()), control);\n"
             r"\1const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties, control, kv);",
         ),
         (
@@ -339,6 +339,7 @@ def install(checkout, cpu_control=False):
             "expert_cache.h",
             "width_policy.h",
             "offload_policy.h",
+            "chunk_policy.h",
             "file_cache.h",
             "routed_batch.h",
             "ggml_stage.h",

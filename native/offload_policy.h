@@ -39,23 +39,35 @@ struct RecentRate {
     }
 };
 
-struct OffloadFeedback {
-    Feedback acceptance;
+struct TransferRates {
     RecentRate gpu_miss, host_miss, copy_rate, read_rate;
 
-    constexpr void observe(int width, int accepted, const Traffic &t) {
-        acceptance.observe(width, accepted);
+    constexpr void observe(const Traffic &t) {
         gpu_miss.observe(t.device, t.access);
         host_miss.observe(t.file, t.device);
         copy_rate.observe(std::max(0.0, t.wait_us - t.read_us), t.device);
         read_rate.observe(t.read_us, t.file);
     }
 
+    template<class Cost>
+    constexpr double per_byte(const Cost &c) const {
+        return gpu_miss.estimate(c.gpu_miss) *
+               (copy_rate.estimate(c.copy_us_per_byte) +
+                host_miss.estimate(c.host_miss) * read_rate.estimate(c.read_us_per_byte));
+    }
+};
+
+struct OffloadFeedback {
+    Feedback acceptance;
+    TransferRates rates;
+
+    constexpr void observe(int width, int accepted, const Traffic &t) {
+        acceptance.observe(width, accepted);
+        rates.observe(t);
+    }
+
     constexpr double cost(const OffloadCost &c, int remaining) const {
-        const double device = c.access_bytes * gpu_miss.estimate(c.gpu_miss);
-        const double file = device * host_miss.estimate(c.host_miss);
-        const double us = c.core_us + device * copy_rate.estimate(c.copy_us_per_byte)
-                          + file * read_rate.estimate(c.read_us_per_byte);
+        const double us = c.core_us + c.access_bytes * rates.per_byte(c);
         return us / acceptance.expected_tokens(c.width, c.continuation, remaining);
     }
 

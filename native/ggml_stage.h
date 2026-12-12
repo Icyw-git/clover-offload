@@ -4,7 +4,7 @@
 // one CUDA device. GGML performs the quantized matmul unchanged.
 #include "block_state.h"
 #include "routed_batch.h"
-#include "offload_policy.h"
+#include "chunk_policy.h"
 #include "file_cache.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -270,6 +270,32 @@ struct Layer {
     std::unique_ptr<Projection> projection;
 };
 
+inline ChunkProfile read_chunk_profile(const Json &cfg) {
+    ChunkProfile profile;
+    profile.width = cfg.at("width").get<int>();
+    const auto &prior = cfg.at("prior");
+    require(profile.width >= 2 && profile.width <= 32 && prior.size() == size_t(profile.width),
+            "invalid verifier width");
+    for (int n = 0; n < profile.width; ++n)
+        profile.prior[n] = prior.at(n).get<double>();
+    for (const auto &row : cfg.at("candidates")) {
+        ChunkCost c;
+        c.chunk = row.at("chunk").get<int>();
+        require(c.chunk >= 0 && c.chunk < profile.width, "invalid verifier chunk");
+        c.gpu_miss = row.at("gpu_miss").get<double>();
+        c.host_miss = row.at("host_miss").get<double>();
+        c.copy_us_per_byte = row.at("copy_us_per_byte").get<double>();
+        c.read_us_per_byte = row.at("read_us_per_byte").get<double>();
+        for (int n = 0; n < profile.width; ++n) {
+            c.core_us[n] = row.at("core_us").at(n).get<double>();
+            c.access_bytes[n] = row.at("access_bytes").at(n).get<double>();
+        }
+        profile.candidates.push_back(c);
+    }
+    require(profile.candidates.size() >= 2, "need multiple verifier candidates");
+    return profile;
+}
+
 class Session {
     inline static Session *active = nullptr;
     std::map<std::string, Layer, std::less<>> layers;
@@ -280,13 +306,15 @@ class Session {
     bool multi = false;
 
     struct Sample {
-        int width;
+        int width, chunk;
         double elapsed_us;
         Traffic traffic;
     };
     bool measuring = false;
     std::vector<OffloadCost> costs;
     OffloadFeedback feedback;
+    ChunkProfile chunks;
+    ChunkFeedback history;
     std::vector<Sample> samples;
     Traffic previous;
     Clock::time_point start;
@@ -337,8 +365,11 @@ public:
         multi = cfg.contains("layers");
         measuring = cfg.value("measure_rounds", false);
         if (measuring) {
-            require(cfg.contains("file") && budget == 0, "width study needs demand-only file staging");
-            if (cfg.contains("width_profile")) {
+            require(cfg.contains("file") && budget == 0, "round study needs demand-only file staging");
+            if (cfg.contains("chunk_profile")) {
+                require(!cfg.contains("width_profile"), "calibrate one policy at a time");
+                chunks = read_chunk_profile(cfg.at("chunk_profile"));
+            } else if (cfg.contains("width_profile")) {
                 for (const auto &c : cfg.at("width_profile")) {
                     costs.push_back({c.at("width").get<int>(), c.at("continuation").get<double>(),
                         c.at("core_us").get<double>(), c.at("access_bytes").get<double>(),
@@ -399,15 +430,20 @@ public:
             if (layer.projection) layer.projection->reset();
         if (active->lane && active->lane->file) active->lane->file->reset();
         active->feedback = {};
+        active->history = {};
         active->samples.clear();
         active->previous = {};
     }
     static void begin_round(const BlockState &control) {
         if (active) active->control = &control;
     }
-    static int step_width(int maximum, int remaining) {
+    static int step_width(int maximum, int remaining, BlockState &control) {
         if (!active || !active->measuring) return maximum;
         auto &s = *active;
+        if (s.chunks.width) {
+            require(maximum == s.chunks.width, "verifier calibration width mismatch");
+            control.select_chunk(s.history.choose(s.chunks));
+        }
         const int width = s.costs.empty() ? maximum : s.feedback.choose(s.costs, maximum, remaining);
         s.start = Clock::now();
         return width;
@@ -422,8 +458,9 @@ public:
             if (layer.projection) layer.projection->accumulate(total);
         const Traffic step = total - s.previous;
         s.previous = total;
-        s.samples.push_back({width, elapsed, step});
-        s.feedback.observe(width, accepted, step);
+        s.samples.push_back({width, s.control->chunk(), elapsed, step});
+        if (s.chunks.width) s.history.observe(accepted, step);
+        else s.feedback.observe(width, accepted, step);
     }
 
     static Json round_log() {
@@ -431,7 +468,7 @@ public:
         Json rows = Json::array();
         for (const auto &sample : active->samples) {
             const auto &t = sample.traffic;
-            rows.push_back({{"width", sample.width}, {"elapsed_us", sample.elapsed_us},
+            rows.push_back({{"width", sample.width}, {"chunk", sample.chunk}, {"elapsed_us", sample.elapsed_us},
                 {"access_bytes", t.access}, {"device_bytes", t.device}, {"file_bytes", t.file},
                 {"wait_us", t.wait_us}, {"read_us", t.read_us}});
         }

@@ -1,6 +1,8 @@
 """Replay identical synthetic routes through real buffered file reads and a CPU device-cache model."""
 
 import argparse
+from contextlib import contextmanager
+from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import asdict
@@ -44,38 +46,57 @@ def workload(seed, layers, rounds, width):
                 yield layer, [e for row in rows for e in row]
 
 
-def replay(path, layout, events, width, slots, dram, read_limit, expected=None):
-    """The CPU device tier holds real payloads. No GPU time is simulated."""
+def replay_step(events, width, *, device, worker, host, slots, expected):
+    """Replay forward sweeps without evicting application caches between rounds."""
+    copies = batches = accesses = 0
+    previous = asdict(host.stats)
+    for il, ids in events:
+        cache = device[il]
+        for start in range(0, len(ids), width * 8):
+            block = ids[start : start + width * 8]
+            for batch in tiles(block, slots):
+                batches += 1
+                accesses += len(batch)
+                missing = [e for e in batch if e not in cache]
+                if missing:
+                    future = worker.submit(host.fetch, il, missing)
+                    copies += len(missing)
+                # Pins are removed from the victim set while the worker reads misses.
+                pinned = {e: cache.pop(e) for e in batch if e in cache}
+                while len(cache) + len(batch) > slots:
+                    cache.pop(next(iter(cache)))
+                if missing:
+                    pinned.update(future.result())
+                for e in batch:
+                    cache[e] = pinned[e]
+                    if expected is not None and digest(cache[e]) != expected[il, e]:
+                        raise ValueError(f"Wrong payload at layer {il}, expert {e}")
+    counts = asdict(host.stats)
+    for name in ("dram_hits", "file_experts", "file_reads", "file_bytes"):
+        counts[name] -= previous[name]
+    if copies != counts["file_experts"] + counts["dram_hits"]:
+        raise ValueError("Device and host counters disagree")
+    return dict(batches=batches, device_loads=copies, accesses=accesses, **counts)
+
+
+@contextmanager
+def open_replay(path, layout, slots, dram, read_limit, expected=None):
     device = {il: {} for il in layout}
-    copies = batches = 0
     with path.open("rb", buffering=0) as source, ThreadPoolExecutor(max_workers=1) as worker:
         host = HostCache(source, layout, dram, read_limit)
-        worker.submit(lambda: None).result()  # exclude thread creation
+        worker.submit(lambda: None).result()
+        yield partial(
+            replay_step, device=device, worker=worker, host=host, slots=slots, expected=expected
+        )
+
+
+def replay(path, layout, events, width, slots, dram, read_limit, expected=None):
+    with open_replay(path, layout, slots, dram, read_limit, expected) as step:
         begin = perf_counter()
-        for il, ids in events:
-            cache = device[il]
-            for start in range(0, len(ids), width * 8):
-                block = ids[start : start + width * 8]
-                for batch in tiles(block, slots):
-                    batches += 1
-                    missing = [e for e in batch if e not in cache]
-                    if missing:
-                        future = worker.submit(host.fetch, il, missing)
-                        copies += len(missing)
-                    # Pins are removed from the victim set while the worker reads misses.
-                    pinned = {e: cache.pop(e) for e in batch if e in cache}
-                    while len(cache) + len(batch) > slots:
-                        cache.pop(next(iter(cache)))
-                    if missing:
-                        pinned.update(future.result())
-                    for e in batch:
-                        cache[e] = pinned[e]
-                        if expected is not None and digest(cache[e]) != expected[il, e]:
-                            raise ValueError(f"Wrong payload at layer {il}, expert {e}")
-        seconds = perf_counter() - begin
-    if copies != host.stats.file_experts + host.stats.dram_hits:
-        raise ValueError("Device and host counters disagree")
-    return dict(batches=batches, device_loads=copies, **asdict(host.stats), seconds=seconds)
+        stats = step(events, width)
+        stats["seconds"] = perf_counter() - begin
+    stats.pop("accesses")
+    return stats
 
 
 def run(args):

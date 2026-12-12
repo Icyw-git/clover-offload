@@ -67,10 +67,26 @@ def runner(command, env, **kwargs):
                     chosen = 4 if "width_profile" in cfg else d["width"]
                     total = sum(layer["bytes_per_expert"] for layer in cfg["layers"])
                     d["drafted"] = chosen - 1
+                    chunk = 2 if "chunk_profile" in cfg else int(env.get("CLOVER_VERIFY_CHUNK", 0))
+                    if "chunk_profile" in cfg or "CLOVER_VERIFY_CHUNK" in env:
+                        # One accepted proposal. With chunk=2 no replay is necessary.
+                        replay = int(chunk == 0)
+                        passes = 2 if chunk == 1 else 1
+                        d["verification"] = dict(
+                            chunk=-1 if "chunk_profile" in cfg else chunk,
+                            calls=passes,
+                            rows=chosen if replay else 2,
+                            replay_rows=2 * replay,
+                            trimmed_rows=0,
+                        )
+                        for layer in d["stage"].values():
+                            layer["phases"].update(verify=passes, replay=replay)
+                            layer["calls"] = layer["tiles"] = 1 + passes + replay
                     d["stage_rounds"] = [
                         dict(
                             width=chosen,
-                            elapsed_us=1000 * chosen,
+                            chunk=chunk,
+                            elapsed_us=1000 * chosen - (500 if chunk == 2 else 0),
                             access_bytes=24 * total,
                             device_bytes=10 * total,
                             file_bytes=sum(layer["file_bytes"] for layer in d["stage"].values()),
@@ -205,6 +221,37 @@ class Stage(unittest.TestCase):
         self.change("adaptive", lambda d: d.update(tokens=[7, 8, 0]))
         with self.assertRaises(SystemExit):
             stage.summarize(self.out)
+
+    def test_staged_verifier_candidates(self):
+        self.multi("--dram-mib", "1", "--compare-chunks", "1", "2")
+        meta = stage.read(self.out / "manifest.json")
+        self.assertEqual(meta["calibrated_chunk"], 2)
+        self.assertEqual(meta["chunk_profile"]["prior"], [0, 1, 0, 0])
+        self.assertEqual(
+            {r["name"] for r in meta["runs"]}, {"ar", "fixed-0", "fixed-1", "fixed-2", "adaptive"}
+        )
+        fixed = stage.read(self.out / "fixed.json")
+        dynamic = stage.read(self.out / "adaptive.json")
+        self.assertEqual(dynamic.pop("chunk_profile"), meta["chunk_profile"])
+        self.assertEqual(dynamic, fixed)
+        for run in meta["runs"]:
+            cmd = stage.read(self.out / run["folder"] / "command.json")
+            self.assertEqual(cmd["argv"][cmd["argv"].index("-ngl") + 1], "99")
+            self.assertIn("--cpu-moe", cmd["argv"])
+        with (self.out / "chunk_summary.csv").open() as f:
+            summary = next(csv.DictReader(f))
+        self.assertEqual(summary["calibrated_fixed"], "fixed-2")
+        self.assertEqual(summary["adaptive_rounds"], "2")
+        self.assertEqual(summary["chunk_changes"], "0")
+        self.change("fixed-1", lambda row: row["stage_rounds"][0].update(chunk=2))
+        with self.assertRaisesRegex(ValueError, "verifier decision"):
+            stage.summarize(self.out)
+
+    def test_staged_chunk_invalid_configuration(self):
+        with self.assertRaisesRegex(ValueError, "smaller than"):
+            self.multi("--dram-mib", "1", "--compare-chunks", "4")
+        with self.assertRaisesRegex(ValueError, "Chunk study"):
+            self.launch("--compare-chunks", "1")
 
     def test_reject_wrong_decision(self):
         self.multi("--dram-mib", "1", "--compare-widths", "4", "8")

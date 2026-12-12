@@ -1,0 +1,43 @@
+{
+  "model": {
+    "width": 16,
+    "chunks": [
+      0,
+      1,
+      2,
+      4,
+      8
+    ],
+    "slots": 16,
+    "expert_bytes": 4096,
+    "call_us": 25,
+    "row_us": 2,
+    "tile_us": 1,
+    "copy_gbps": 12
+  },
+  "synthetic": true,
+  "rollback": false,
+  "layers": [
+    0,
+    12
+  ],
+  "train_seeds": [
+    19,
+    20,
+    21
+  ],
+  "test_seeds": [
+    31,
+    32,
+    33
+  ],
+  "dram_kib": [
+    0,
+    256,
+    1024
+  ],
+  "read_gbps": [
+    1,
+    8
+  ]
+}

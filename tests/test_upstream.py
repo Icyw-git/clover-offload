@@ -81,6 +81,13 @@ class UpstreamPatch(unittest.TestCase):
             self.assertNotIn("clover_set_stage", patch.read_text(encoding="utf-8"))
         else:
             self.assertIn("step_opt, &penalties, control, kv", runner)
+            self.assertLess(
+                runner.index("Session::step_width"), runner.index("common_self_spec_step(")
+            )
+            self.assertLess(
+                runner.index("common_self_spec_step("), runner.index("Session::end_step")
+            )
+            self.assertIn("history.choose(s.chunks)", patch.read_text(encoding="utf-8"))
         if not shutil.which("git"):
             self.skipTest("Git needed to apply patches")
         work = root / "upstream"

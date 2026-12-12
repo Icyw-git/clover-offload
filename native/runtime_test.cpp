@@ -5,7 +5,7 @@
 #include <sstream>
 #include "routed_batch.h"
 #include "width_policy.h"
-#include "offload_policy.h"
+#include "chunk_policy.h"
 
 #include <array>
 #include <atomic>
@@ -51,6 +51,28 @@ static void invalid_window_test() {
         throw std::runtime_error("unsafe KV window accepted");
     }
 }
+
+constexpr bool chunk_test() {
+    constexpr double prior[] = {0.5, 0.5};
+    ChunkCost full, split;
+    full.core_us = {10, 10};
+    split.core_us = {5, 18};
+    full.access_bytes = {1000, 1000};
+    split.access_bytes = {100, 1000};
+    ChunkFeedback history;
+    auto prefer_split = [&] {
+        return history.estimate(split, 2, prior) < history.estimate(full, 2, prior);
+    };
+    if (prefer_split()) return false;
+    history.observe(0, {});
+    if (!prefer_split()) return false;
+    history.observe(1, {});
+    if (prefer_split()) return false;
+    history = {};
+    history.observe(1, {1000, 1000, 1000, 5000, 4000});
+    return prefer_split();
+}
+static_assert(chunk_test(), "chunk selection must respond to both history and transfer cost");
 
 constexpr bool offload_test() {
     constexpr OffloadCost narrow{4,.95,100,1000,.5,.5,.01,.01};

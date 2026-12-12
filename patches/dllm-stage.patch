@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/common/block_state.h
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,119 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -21,6 +21,7 @@
 +// [0, begin_) passed verification but becomes durable only on commit().
 +class BlockState {
 +    int chunk_;
++    bool adaptive_ = false;
 +    int begin_ = 0;
 +    VerifyStats stats_;
 +    int prefix_;
@@ -41,6 +42,12 @@
 +        if (chunk < 0 || chunk > 32) throw std::invalid_argument("CLOVER_VERIFY_CHUNK must be 0..32");
 +    }
 +
++    void select_chunk(int chunk) {
++        if (phase_ != Phase::Idle) throw std::logic_error("cannot change a running verifier");
++        chunk_ = chunk;
++        adaptive_ = true;
++    }
++    constexpr int reported_chunk() const { return adaptive_ ? -1 : chunk_; }
 +    constexpr int chunk() const { return chunk_; }
 +    constexpr bool segmented() const { return chunk_ > 0 && chunk_ < width_; }
 +    constexpr int verify_end() const {
@@ -164,7 +171,7 @@
  #include "speculative-self.h"
  #include "speculative-penalty.h"
  #include "common.h"
-@@ -115,23 +116,32 @@
+@@ -115,23 +116,33 @@
  
  self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
                                       const common_self_penalty * penalties) {
@@ -179,6 +186,7 @@
      const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
      const int nv = llama_vocab_n_tokens(vocab);
      const int width = opt.width;
++    if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");
 +    control.draft(pos, width);
 +    kv.visit(ctx, control);
      ggml_logits_selection selected{};
@@ -199,7 +207,7 @@
          return static_cast<const float *>(adjusted.data());
      };
      auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
-@@ -163,38 +173,57 @@
+@@ -163,38 +174,57 @@
          restore(ctx, state, pos);
      }
      result.draft_s = seconds(t);
@@ -388,6 +396,72 @@
 +    if (!block_test()) throw std::runtime_error("committed prefix mismatch");
 +}
 +
++} // namespace clover
+--- /dev/null
++++ b/examples/speculative-self/chunk_policy.h
+@@ -0,0 +1,63 @@
++#pragma once
++
++#include "offload_policy.h"
++#include <array>
++
++namespace clover {
++
++// Index by the accepted proposal count. The entry includes the whole round,
++// including draft, repeated verifier calls, and any prefix replay.
++struct ChunkCost {
++    int chunk = 0;
++    double gpu_miss = 0, host_miss = 0, copy_us_per_byte = 0, read_us_per_byte = 0;
++    std::array<double, 32> core_us{}, access_bytes{};
++};
++
++struct ChunkProfile {
++    int width = 0;
++    std::array<double, 32> prior{};
++    std::vector<ChunkCost> candidates;
++};
++
++struct ChunkFeedback {
++    TransferRates rates;
++    std::array<double, 32> recent{};
++
++    constexpr void observe(int accepted, const Traffic &traffic) {
++        for (double &weight : recent) weight *= 0.8;
++        recent[accepted] += 1;
++        rates.observe(traffic);
++    }
++
++    constexpr double estimate(const ChunkCost &c, int width, const double *prior) const {
++        const double transfer = rates.per_byte(c);
++        double sum = 0, mass = 0;
++        for (int n = 0; n < width; ++n) {
++            const double weight = 2 * prior[n] + recent[n];
++            sum += weight * (c.core_us[n] + c.access_bytes[n] * transfer);
++            mass += weight;
++        }
++        return sum / mass;
++    }
++
++    // Same width and greedy acceptance across arms. Expected committed length
++    // is common to all candidates, so minimize expected microseconds per round.
++    template<class Candidates>
++    constexpr int choose(int width, const double *prior, const Candidates &candidates) const {
++        int chunk = 0;
++        double best = std::numeric_limits<double>::infinity();
++        for (const auto &c : candidates) {
++            const double us = estimate(c, width, prior);
++            if (us < best || (us == best && c.chunk < chunk)) {
++                best = us;
++                chunk = c.chunk;
++            }
++        }
++        return chunk;
++    }
++
++    int choose(const ChunkProfile &p) const {
++        return choose(p.width, p.prior.data(), p.candidates);
++    }
++};
 +} // namespace clover
 --- a/examples/speculative-self/CMakeLists.txt
 +++ b/examples/speculative-self/CMakeLists.txt
@@ -722,14 +796,14 @@
 +} // namespace clover
 --- /dev/null
 +++ b/examples/speculative-self/ggml_stage.h
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,492 @@
 +#pragma once
 +
 +// Experimental standalone-runner adapter. Selected CPU MoE down projections,
 +// one CUDA device. GGML performs the quantized matmul unchanged.
 +#include "block_state.h"
 +#include "routed_batch.h"
-+#include "offload_policy.h"
++#include "chunk_policy.h"
 +#include "file_cache.h"
 +#include "ggml.h"
 +#include "gguf.h"
@@ -995,6 +1069,32 @@
 +    std::unique_ptr<Projection> projection;
 +};
 +
++inline ChunkProfile read_chunk_profile(const Json &cfg) {
++    ChunkProfile profile;
++    profile.width = cfg.at("width").get<int>();
++    const auto &prior = cfg.at("prior");
++    require(profile.width >= 2 && profile.width <= 32 && prior.size() == size_t(profile.width),
++            "invalid verifier width");
++    for (int n = 0; n < profile.width; ++n)
++        profile.prior[n] = prior.at(n).get<double>();
++    for (const auto &row : cfg.at("candidates")) {
++        ChunkCost c;
++        c.chunk = row.at("chunk").get<int>();
++        require(c.chunk >= 0 && c.chunk < profile.width, "invalid verifier chunk");
++        c.gpu_miss = row.at("gpu_miss").get<double>();
++        c.host_miss = row.at("host_miss").get<double>();
++        c.copy_us_per_byte = row.at("copy_us_per_byte").get<double>();
++        c.read_us_per_byte = row.at("read_us_per_byte").get<double>();
++        for (int n = 0; n < profile.width; ++n) {
++            c.core_us[n] = row.at("core_us").at(n).get<double>();
++            c.access_bytes[n] = row.at("access_bytes").at(n).get<double>();
++        }
++        profile.candidates.push_back(c);
++    }
++    require(profile.candidates.size() >= 2, "need multiple verifier candidates");
++    return profile;
++}
++
 +class Session {
 +    inline static Session *active = nullptr;
 +    std::map<std::string, Layer, std::less<>> layers;
@@ -1005,13 +1105,15 @@
 +    bool multi = false;
 +
 +    struct Sample {
-+        int width;
++        int width, chunk;
 +        double elapsed_us;
 +        Traffic traffic;
 +    };
 +    bool measuring = false;
 +    std::vector<OffloadCost> costs;
 +    OffloadFeedback feedback;
++    ChunkProfile chunks;
++    ChunkFeedback history;
 +    std::vector<Sample> samples;
 +    Traffic previous;
 +    Clock::time_point start;
@@ -1062,8 +1164,11 @@
 +        multi = cfg.contains("layers");
 +        measuring = cfg.value("measure_rounds", false);
 +        if (measuring) {
-+            require(cfg.contains("file") && budget == 0, "width study needs demand-only file staging");
-+            if (cfg.contains("width_profile")) {
++            require(cfg.contains("file") && budget == 0, "round study needs demand-only file staging");
++            if (cfg.contains("chunk_profile")) {
++                require(!cfg.contains("width_profile"), "calibrate one policy at a time");
++                chunks = read_chunk_profile(cfg.at("chunk_profile"));
++            } else if (cfg.contains("width_profile")) {
 +                for (const auto &c : cfg.at("width_profile")) {
 +                    costs.push_back({c.at("width").get<int>(), c.at("continuation").get<double>(),
 +                        c.at("core_us").get<double>(), c.at("access_bytes").get<double>(),
@@ -1124,15 +1229,20 @@
 +            if (layer.projection) layer.projection->reset();
 +        if (active->lane && active->lane->file) active->lane->file->reset();
 +        active->feedback = {};
++        active->history = {};
 +        active->samples.clear();
 +        active->previous = {};
 +    }
 +    static void begin_round(const BlockState &control) {
 +        if (active) active->control = &control;
 +    }
-+    static int step_width(int maximum, int remaining) {
++    static int step_width(int maximum, int remaining, BlockState &control) {
 +        if (!active || !active->measuring) return maximum;
 +        auto &s = *active;
++        if (s.chunks.width) {
++            require(maximum == s.chunks.width, "verifier calibration width mismatch");
++            control.select_chunk(s.history.choose(s.chunks));
++        }
 +        const int width = s.costs.empty() ? maximum : s.feedback.choose(s.costs, maximum, remaining);
 +        s.start = Clock::now();
 +        return width;
@@ -1147,8 +1257,9 @@
 +            if (layer.projection) layer.projection->accumulate(total);
 +        const Traffic step = total - s.previous;
 +        s.previous = total;
-+        s.samples.push_back({width, elapsed, step});
-+        s.feedback.observe(width, accepted, step);
++        s.samples.push_back({width, s.control->chunk(), elapsed, step});
++        if (s.chunks.width) s.history.observe(accepted, step);
++        else s.feedback.observe(width, accepted, step);
 +    }
 +
 +    static Json round_log() {
@@ -1156,7 +1267,7 @@
 +        Json rows = Json::array();
 +        for (const auto &sample : active->samples) {
 +            const auto &t = sample.traffic;
-+            rows.push_back({{"width", sample.width}, {"elapsed_us", sample.elapsed_us},
++            rows.push_back({{"width", sample.width}, {"chunk", sample.chunk}, {"elapsed_us", sample.elapsed_us},
 +                {"access_bytes", t.access}, {"device_bytes", t.device}, {"file_bytes", t.file},
 +                {"wait_us", t.wait_us}, {"read_us", t.read_us}});
 +        }
@@ -1230,7 +1341,7 @@
 +} // namespace clover
 --- /dev/null
 +++ b/examples/speculative-self/offload_policy.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,89 @@
 +#pragma once
 +
 +#include "width_policy.h"
@@ -1272,23 +1383,35 @@
 +    }
 +};
 +
-+struct OffloadFeedback {
-+    Feedback acceptance;
++struct TransferRates {
 +    RecentRate gpu_miss, host_miss, copy_rate, read_rate;
 +
-+    constexpr void observe(int width, int accepted, const Traffic &t) {
-+        acceptance.observe(width, accepted);
++    constexpr void observe(const Traffic &t) {
 +        gpu_miss.observe(t.device, t.access);
 +        host_miss.observe(t.file, t.device);
 +        copy_rate.observe(std::max(0.0, t.wait_us - t.read_us), t.device);
 +        read_rate.observe(t.read_us, t.file);
 +    }
 +
++    template<class Cost>
++    constexpr double per_byte(const Cost &c) const {
++        return gpu_miss.estimate(c.gpu_miss) *
++               (copy_rate.estimate(c.copy_us_per_byte) +
++                host_miss.estimate(c.host_miss) * read_rate.estimate(c.read_us_per_byte));
++    }
++};
++
++struct OffloadFeedback {
++    Feedback acceptance;
++    TransferRates rates;
++
++    constexpr void observe(int width, int accepted, const Traffic &t) {
++        acceptance.observe(width, accepted);
++        rates.observe(t);
++    }
++
 +    constexpr double cost(const OffloadCost &c, int remaining) const {
-+        const double device = c.access_bytes * gpu_miss.estimate(c.gpu_miss);
-+        const double file = device * host_miss.estimate(c.host_miss);
-+        const double us = c.core_us + device * copy_rate.estimate(c.copy_us_per_byte)
-+                          + file * read_rate.estimate(c.read_us_per_byte);
++        const double us = c.core_us + c.access_bytes * rates.per_byte(c);
 +        return us / acceptance.expected_tokens(c.width, c.continuation, remaining);
 +    }
 +
@@ -1409,12 +1532,11 @@
      llama_memory_clear(llama_get_memory(ctx), true);
      llama_set_causal_attn(ctx, true);
      llama_set_n_expert_used(ctx, 0);
-@@ -107,11 +112,17 @@
+@@ -107,11 +112,16 @@
          text += common_token_to_piece(vocab, t, true);
          return llama_vocab_is_eog(vocab, t) || int(generated.size()) >= limit;
      };
 +    clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0));
-+    if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");
 +    clover::KvProbe kv(std::getenv("CLOVER_KV"));
      bool done = emit(pending);
      while (!done && pos < int(llama_n_ctx_seq(ctx))) {
@@ -1427,7 +1549,7 @@
              if (common_self_decode(ctx, { pending }, pos++, true, width == 0 && !penalized ? selection : nullptr)) {
                  ++gpu_ar;
                  pending = selected.best[0];
-@@ -123,14 +134,20 @@
+@@ -123,14 +133,20 @@
                  }
                  pending = best(logits.data(), nv);
              }
@@ -1439,7 +1561,7 @@
 -        const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties);
 +        clover::stage::Session::begin_round(control);
 +        auto step_opt = opt;
-+        step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()));
++        step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()), control);
 +        const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties, control, kv);
          const int n = int(round.tokens.size()) - 1;
          accepted_lengths.push_back(n);
@@ -1450,12 +1572,12 @@
          accepted += n;
          pos += n + 1;
          gpu_draft += round.gpu_draft;
-@@ -161,6 +178,14 @@
+@@ -161,6 +177,14 @@
          { "gpu_draft", gpu_draft },
          { "gpu_verify", gpu_verify },
          { "gpu_ar", gpu_ar },
 +        { "committed_prefix", control.prefix() },
-+        { "verification", {{"chunk",control.chunk()}, {"calls",control.stats().calls},
++        { "verification", {{"chunk",control.reported_chunk()}, {"calls",control.stats().calls},
 +             {"rows",control.stats().rows}, {"replay_rows",control.stats().replay_rows},
 +             {"trimmed_rows",control.stats().trimmed_rows}} },
 +        { "kv", {{"mode",kv.mode()}, {"checks",kv.checks}, {"windows",kv.windows},
@@ -1465,7 +1587,7 @@
          { "accepted_lengths", accepted_lengths },
          { "drafted", drafted },
          { "accepted", accepted },
-@@ -172,6 +197,22 @@
+@@ -172,6 +196,22 @@
  }
  
  int main(int argc, char ** argv) try {
@@ -1488,7 +1610,7 @@
      common_params params;
      params.sampling.temp = 0.0f;
      if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI, usage)) {
-@@ -184,6 +225,8 @@
+@@ -184,6 +224,8 @@
      }
      params.sampling.backend_sampling = false;
      params.warmup                    = false;
@@ -1497,7 +1619,7 @@
      common_init();
      llama_backend_init();
      if (opt.rollback) {
-@@ -223,6 +266,7 @@
+@@ -223,6 +265,7 @@
      }
  
      const auto *  vocab = llama_model_get_vocab(model);

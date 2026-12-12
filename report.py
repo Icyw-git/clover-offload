@@ -58,15 +58,19 @@ def results(root, run, requests, rollback, include_warmup=False):
                 yield d
 
 
-def verification_work(lengths, widths, chunk, rollback):
+def verification_work(lengths, widths, chunk, rollback, *, choices=None):
     """Reconstruct rows from accepted proposals, independently of runner counters."""
-    if not 0 <= chunk <= 32:
-        raise ValueError("Invalid verification chunk")
+    if choices is None:
+        if not 0 <= chunk <= 32:
+            raise ValueError("Invalid verification chunk")
+        choices = [chunk] * len(lengths)
     calls = rows = replay_rows = trimmed_rows = replays = 0
-    for n, width in zip(lengths, widths, strict=True):
+    for n, width, selected in zip(lengths, widths, choices, strict=True):
+        if not 0 <= selected <= 32:
+            raise ValueError("Invalid verification chunk")
         if not 0 <= n < width:
             raise ValueError("Invalid accepted prefix")
-        step = chunk or width
+        step = selected or width
         keep = n + 1  # include the input pending token
         passes = (keep + step - 1) // step
         evaluated = min(width, passes * step)
@@ -94,8 +98,15 @@ def decode_phases(record, adaptive=False):
         else [record["width"]] * len(lengths)
     )
     stats = record.get("verification")
+    chunk = stats["chunk"] if stats is not None else 0
+    choices = None
+    if chunk == -1:
+        steps = record.get("stage_rounds")
+        if steps is None or any("chunk" not in s for s in steps):
+            raise ValueError("Missing adaptive verifier decisions")
+        choices = [s["chunk"] for s in steps]
     expected, replays = verification_work(
-        lengths, widths, stats["chunk"] if stats is not None else 0, record.get("rollback", False)
+        lengths, widths, chunk, record.get("rollback", False), choices=choices
     )
     if stats is not None and stats != expected:
         raise ValueError("Inconsistent verification counters")

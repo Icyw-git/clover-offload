@@ -3,7 +3,7 @@
 from math import isclose, isfinite
 
 
-def summary(comparisons, decisions):
+def summary(comparisons, decisions, field="width"):
     """The fastest fixed arm has the smallest fixed-time / adaptive-time ratio."""
     fixed = [r for r in comparisons if r["base"].startswith("fixed-")]
     best = (
@@ -15,15 +15,15 @@ def summary(comparisons, decisions):
         if row["group"] != "adaptive":
             continue
         key = row["rep"], row["index"]
-        width = row["width"]
-        changes += int(key in previous and previous[key] != width)
-        previous[key] = width
+        chosen = row[field]
+        changes += int(key in previous and previous[key] != chosen)
+        previous[key] = chosen
         rounds += 1
     return dict(
         best_fixed=best.get("base"),
         speedup_vs_best=best.get("speedup"),
         adaptive_rounds=rounds,
-        width_changes=changes,
+        **{f"{field}_changes": changes},
     )
 
 
@@ -54,36 +54,20 @@ def fit(width, samples):
     )
 
 
-class Audit:
-    """Recompute decisions offline from past observations only. Never drives the runner."""
-
-    def __init__(self, profile):
-        self.profile = profile
-        self.successes = self.trials = 0
+class TransferRates:
+    def __init__(self):
         self.recent = {}
 
-    def estimate(self, c, remaining):
+    def per_byte(self, c):
         def rate(k):
             value, weight = self.recent.get(k, (0, 0))
             return (4 * c[k] + value) / (4 + weight)
 
-        p = (8 * c["continuation"] + self.successes) / (8 + self.trials)
-        tokens = 1.0
-        for _ in range(1, min(c["width"], remaining)):
-            tokens = 1 + p * tokens
-        device = c["access_bytes"] * rate("gpu_miss")
-        file_bytes = device * rate("host_miss")
-        return (
-            c["core_us"] + device * rate("copy_us_per_byte") + file_bytes * rate("read_us_per_byte")
-        ) / tokens
-
-    def choose(self, remaining):
-        return min((self.estimate(c, remaining), c["width"]) for c in self.profile)[1]
+        return rate("gpu_miss") * (
+            rate("copy_us_per_byte") + rate("host_miss") * rate("read_us_per_byte")
+        )
 
     def observe(self, s):
-        accepted = s["accepted"]
-        self.successes = 0.8 * self.successes + accepted
-        self.trials = 0.8 * self.trials + accepted + int(accepted < s["width"] - 1)
         device, file_bytes = s["device_bytes"], s["file_bytes"]
         for k, n, d in (
             ("gpu_miss", device, s["access_bytes"]),
@@ -93,6 +77,31 @@ class Audit:
         ):
             value, weight = self.recent.get(k, (0, 0))
             self.recent[k] = (0.8 * value + (n / d if d else 0), 0.8 * weight + int(d > 0))
+
+
+class Audit:
+    """Recompute decisions offline from past observations only. Never drives the runner."""
+
+    def __init__(self, profile):
+        self.profile = profile
+        self.successes = self.trials = 0
+        self.rates = TransferRates()
+
+    def estimate(self, c, remaining):
+        p = (8 * c["continuation"] + self.successes) / (8 + self.trials)
+        tokens = 1.0
+        for _ in range(1, min(c["width"], remaining)):
+            tokens = 1 + p * tokens
+        return (c["core_us"] + c["access_bytes"] * self.rates.per_byte(c)) / tokens
+
+    def choose(self, remaining):
+        return min((self.estimate(c, remaining), c["width"]) for c in self.profile)[1]
+
+    def observe(self, s):
+        accepted = s["accepted"]
+        self.successes = 0.8 * self.successes + accepted
+        self.trials = 0.8 * self.trials + accepted + int(accepted < s["width"] - 1)
+        self.rates.observe(s)
 
 
 def verified_rounds(record, layers, limit, profile=None):

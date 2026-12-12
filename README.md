@@ -1,5 +1,56 @@
 # Clover 单卡推理实验
 
+## v11 按专家搬运成本动态选择验证段长
+
+目标是区分两个问题。把一次验证拆成若干段能否减少浪费？已经用校准数据选好固定段长后，逐轮调整还有多少增益？v11 沿用 v10 固定的 dllm.cpp 提交和 greedy 自推测路径。默认仍为整块验证。动态段长只在 stage.py run --compare-chunks 实验中启用。
+
+### 实现和对照
+
+- 固定草拟宽度 W。候选 0 表示整块，正整数 C 表示每次验证至多 C 行。C = 1 仍要进行整窗草拟，逐 token AR 需要单独加 --with-ar。动态段长和 --compare-widths 互斥。实验关闭预取和回滚裁剪，各组使用相同的专家槽位和 DRAM 预算。
+- 用校准请求跑完所有固定候选，按各组所有校准轮的总耗时选出 calibrated_fixed。按接受长度 n 统计每组的非等待时间和访问字节数。每个桶加入一份本组均值以减小小样本波动。需要校准阶段实际产生设备搬运和文件读取。
+- native/chunk_policy.h 在每轮草拟开始前估计各候选的期望时间。每个 n 的预测时间等于非等待时间加上访问字节数乘以单位成本。单位成本等于设备未命中率乘以（每字节搬运时间 + DRAM 未命中率 × 每字节文件读取时间）。等待时间已包含读文件时间，估计搬运部分时先扣除读取时间。
+- 接受长度分布由两份校准先验和近期直方图加权得到。搬运统计共用 native/offload_policy.h 中的四份先验权重。每轮提交后把历史乘以 0.8，再加入本轮观测。每个请求重新初始化，当前轮的路由、接受数和耗时都不能用于本轮决策。相同估计耗时优先小编号。
+- chunk_study.py 独立复算决策。报告核对各组输出 token、同一草拟宽度下的逐轮接受长度，以及每层与每轮的流量和等待时间。AR 只比对输出 token。若不一致，停止并检查日志。
+
+### 无 GPU 复现
+
+从项目根目录执行，输出目录需为新目录。最后一行需要支持 C++17 的 Clang，可单独运行。
+
+```bash
+python -B -m unittest discover -s tests
+python -B chunk_replay.py --out runs/chunk-replay
+python -B tests/chunk_parity.py runs/chunk-replay --out runs/chunk-check.cpp
+clang++ -std=c++17 -fsyntax-only -Inative runs/chunk-check.cpp
+```
+
+examples/v11 含参数、校准结果、216 组留出回放记录、576 次动态决策和 12 个场景的汇总。校准用种子 19、20、21，评测用 31、32、33。每个请求的 16 轮各含一次接受长度 0 至 15。校准打乱顺序，评测分别打乱和按接受长度递增排列。后者人为制造局部相关性，不能代替真实请求的接受分布。
+
+沿用 v10 的合成 top-8 路由和带哈希校验的临时文件读取。W = 16，C 取 0、1、2、4、8。选第 0 和 12 层，每层 16 个槽，每个专家 4 KiB。应用层 DRAM 容量为 0、256、1024 KiB。读取可能命中系统页缓存。设备槽位由 CPU 模拟，所有时间均由模型计算。假设文件带宽 1 或 8 GB/s、设备拷贝带宽 12 GB/s，每次解码 25 微秒、每行 2 微秒、每个 tile 1 微秒。结果不能用作真实 SSD 带宽或 GPU 吞吐量。
+
+synthetic_summary.csv 中 modeled_vs_* 均为对应基线总模型时间除以动态策略总模型时间，大于 1 表示动态策略更快。每个场景先合并三个评测种子。
+
+| 轮次顺序 | 动态优于整块 | 动态优于校准固定段长 | 相对校准固定段长的几何平均比值 |
+| --- | ---: | ---: | ---: |
+| 打乱 | 4/6 | 0/6 | 0.9775 |
+| 按接受长度递增 | 6/6 | 5/6 | 1.0067 |
+
+本批数据中，校准选出的固定段长与留出集事后最优固定段长恰好都相同。动态策略对顺序敏感。下一步应在真实请求上保留校准固定组，测量接受长度的时间相关性和动态选择的额外成本。
+
+### 单卡联调
+
+使用 v7 所述 Linux CUDA 环境。两份补丁二选一，stage.py build 默认应用含动态段长的 dllm-stage.patch。CPU 控制补丁支持固定分段。以下命令会下载模型并构建上游代码，--smoke 仅验证链路。
+
+```bash
+python deploy.py all --stage-trace 16 --fetch --smoke --out runs/v11-inputs
+python stage.py build --source build-clover/trace --checkout build-clover/stage-v11
+python stage.py run --checkout build-clover/stage-v11 --routes runs/v11-inputs/routes \
+    --layers 0 1 --cache-mib 128 --dram-mib 256 --read-kib 4096 \
+    --width 16 --compare-chunks 1 2 4 8 --with-ar --smoke --out runs/check-v11
+python stage.py report runs/check-v11
+```
+
+正式测量时去掉两处 --smoke 并换新输出目录。先看 stage_comparison.csv 中的 valid 和 mismatches，再看 chunk_summary.csv 的 speedup_vs_calibrated。speedup_vs_best 以留出集上事后最快的固定组为参照。calibration/chunk_profile.json 和 chunk_decisions.csv 可用于追踪每轮选择。比较真实模型时记录机器、GGUF、缓存预算、文件系统页缓存状态和执行顺序。
+
 ## v10 整块草拟与分块验证
 
 本轮研究一个具体问题。草拟仍然一次生成整窗，验证遇到第一个不匹配就可以停止。将验证拆小，能省掉多余的计算和权重读取，但会增加独立解码调用。这里在 [dllm.cpp 固定提交](https://github.com/DiffuSpace/dllm.cpp/tree/1a9fed72beb18d69b01f11d8ad5db5c7aa99733f) 的 common_self_spec_step 内复用了上游的自推测路径。参考 [Diffulex 的请求后处理](https://github.com/SJTU-DENG-Lab/Diffulex/blob/37b1f7f818df3df24e72a278f2f21b687174d3e6/diffulex/engine/request.py) 对前序块就绪的要求，按顺序推进同一序列的多个验证段。每轮只有一个非因果草拟窗口，不包含多块并行去噪或独立的多请求调度。

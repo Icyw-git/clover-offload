@@ -62,7 +62,7 @@ class Study(unittest.TestCase):
                 sample(accepted=0, device_bytes=0, file_bytes=0, wait_us=0, read_us=0)
             )
         self.assertEqual(self.policy.choose(64), 4)
-        self.assertEqual(self.policy.recent["read_us_per_byte"], (0, 0))
+        self.assertEqual(self.policy.rates.recent["read_us_per_byte"], (0, 0))
 
     def test_actual_change_and_partial_last_block(self):
         steps = [sample(), sample(width=4, accepted=3)]

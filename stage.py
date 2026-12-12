@@ -9,6 +9,7 @@ import subprocess
 
 import allocation
 import bench
+import chunk_study
 import report
 import stage_patch
 import width_study
@@ -83,17 +84,13 @@ def multi_configs(args, trace):
         raise ValueError("Rebuild the v6 runner to export GGUF offsets")
     sizes = {il: layout[str(il)]["bytes_per_expert"] for il in trace}
     plan = allocation.allocate(trace, sizes, args.cache_mib * 2**20)
-    if not args.compare_widths and args.budget > min(plan.tuned.values()):
+    if not args.study and args.budget > min(plan.tuned.values()):
         raise ValueError("Prefetch budget exceeds the smallest tuned layer cache")
-    ranking = (
-        {}
-        if args.compare_widths
-        else {il: allocation.ranking(events) for il, events in trace.items()}
-    )
+    ranking = {} if args.study else {il: allocation.ranking(events) for il, events in trace.items()}
     configs = {}
     policies = (
         {"demand": plan.tuned}
-        if args.compare_widths
+        if args.study
         else {"uniform": plan.uniform, "demand": plan.tuned, "prefetch": plan.tuned}
     )
     for name, slots in policies.items():
@@ -116,7 +113,7 @@ def multi_configs(args, trace):
                 dram_bytes=args.dram_mib * 2**20,
                 read_bytes=args.read_kib * 1024,
             )
-    if args.dram_mib is not None and not args.compare_widths:
+    if args.dram_mib is not None and not args.study:
         # Same CUDA path and slots as demand, with the original GGML weight buffer.
         configs["mapped"] = dict(
             layers=configs["demand"]["layers"], cache_bytes=plan.limit, budget=0
@@ -128,7 +125,7 @@ def warmup(rows, count):
     return [dict(rows[i % len(rows)], dataset_index=-i - 1) for i in range(count)]
 
 
-def calibrate_widths(args, meta, demand, train):
+def calibrate_policy(args, meta, demand, train):
     """Use the real staged runner, identical slot allocation and disjoint requests."""
     root = args.out / "calibration"
     root.mkdir()
@@ -140,20 +137,34 @@ def calibrate_widths(args, meta, demand, train):
     calibration = argparse.Namespace(**vars(args))
     calibration.out = root
     limits = {r["dataset_index"]: r["request"]["max_tokens"] for r in train}
-    profile = []
+    observations = {}
     reference = None
-    for w in args.compare_widths:
-        run = dict(name=f"fixed-{w}", width=w, folder=f"fixed-{w}")
-        bench.execute(calibration, root / run["folder"], w, True, stage_config=path)
+    for value in args.study:
+        w = args.width if args.compare_chunks else value
+        chunk = value if args.compare_chunks else None
+        run = dict(name=f"fixed-{value}", width=w, folder=f"fixed-{value}")
+        bench.execute(
+            calibration, root / run["folder"], w, True, stage_config=path, verify_chunk=chunk
+        )
         tokens, samples = [], []
         for rec in report.results(root, run, requests, 0):
             layers = layer_results(meta, rec, run["name"])
-            samples.extend(width_study.verified_rounds(rec, layers, limits[rec["dataset_index"]]))
-            tokens.append(rec["tokens"])
+            steps = width_study.verified_rounds(rec, layers, limits[rec["dataset_index"]])
+            if args.compare_chunks:
+                chunk_study.audit(rec, steps, chunk)
+            samples.extend(steps)
+            tokens.append((rec["tokens"], rec["accepted_lengths"] if args.compare_chunks else None))
         if reference is not None and tokens != reference:
-            raise ValueError(f"Calibration tokens changed at width {w}")
+            raise ValueError(f"Calibration generation changed in {run['name']}")
         reference = tokens
-        profile.append(width_study.fit(w, samples))
+        observations[value] = samples
+    if args.compare_chunks:
+        meta["calibrated_chunk"] = chunk_study.best_fixed(observations)
+        profile = chunk_study.fit(args.width, observations)
+        meta["chunk_profile"] = profile
+        write(root / "chunk_profile.json", profile)
+        return {"fixed": fixed, "adaptive": dict(fixed, chunk_profile=profile)}
+    profile = [width_study.fit(w, samples) for w, samples in observations.items()]
     meta["width_profile"] = profile
     report.write_csv(root / "width_profile.csv", profile)
     return {"fixed": fixed, "adaptive": dict(fixed, width_profile=profile)}
@@ -165,15 +176,18 @@ def launch(args):
         if not args.layers or args.dram_mib is None or len(args.compare_widths) < 2:
             raise ValueError("Width study needs --layers, --dram-mib and two or more widths")
 
+    if args.compare_chunks is not None:
+        args.compare_chunks = sorted({0, *args.compare_chunks})
+        if not args.layers or args.dram_mib is None or max(args.compare_chunks) >= args.width:
+            raise ValueError(
+                "Chunk study needs --layers, --dram-mib and chunks smaller than --width"
+            )
+    args.study = args.compare_widths or args.compare_chunks
     if args.dram_mib is not None and (not args.layers or args.dram_mib < 0 or args.read_kib < 0):
         raise ValueError("File staging requires --layers and nonnegative DRAM and read limits")
     if args.layers:
         layers = allocation.selected_layers(args.layers)
-        if (
-            not args.cache_mib
-            or args.cache_mib <= 0
-            or (not args.compare_widths and args.budget < 1)
-        ):
+        if not args.cache_mib or args.cache_mib <= 0 or (not args.study and args.budget < 1):
             raise ValueError("Use positive --cache-mib and positive --budget per layer")
         if args.slots is not None:
             raise ValueError("--layers uses --cache-mib instead of --slots")
@@ -200,7 +214,7 @@ def launch(args):
     if trace["model_sha256"] != meta["model_sha256"] or trace["commit"] != meta["commit"]:
         raise ValueError("Use the same GGUF and dllm.cpp commit as the trace")
     train = []
-    if args.compare_widths:
+    if args.study:
         train = [r for r in read(args.requests) if 0 <= r["dataset_index"] < args.calibration]
     if args.smoke:
         test = test[:3]
@@ -227,9 +241,14 @@ def launch(args):
     write(args.out / "requests.json", warm + test)
     if args.layers:
         report.write_csv(args.out / "allocation.csv", meta["allocation"])
-    if args.compare_widths:
-        configs = calibrate_widths(args, meta, configs["demand"], train)
-        groups = {f"fixed-{w}": (w, "fixed") for w in args.compare_widths}
+    fixed_chunks = {}
+    if args.study:
+        configs = calibrate_policy(args, meta, configs["demand"], train)
+        groups = {
+            f"fixed-{v}": (args.width if args.compare_chunks else v, "fixed") for v in args.study
+        }
+        if args.compare_chunks:
+            fixed_chunks = {f"fixed-{v}": v for v in args.study}
         groups["adaptive"] = (maximum, "adaptive")
     else:
         groups = {"cpu": (args.width, None), **{name: (args.width, name) for name in configs}}
@@ -237,7 +256,7 @@ def launch(args):
         write(args.out / f"{name}.json", config)
     if args.with_ar:
         groups["ar"] = (0, "demand")
-        if args.compare_widths:
+        if args.study:
             write(args.out / "demand.json", dict(configs["fixed"], measure_rounds=False))
     names = list(groups)
     runs = []
@@ -246,13 +265,20 @@ def launch(args):
         for name in names[shift:] + names[:shift]:
             width, policy = groups[name]
             runs.append(
-                dict(rep=rep, name=name, width=width, policy=policy, folder=f"{rep:02}-{name}")
+                dict(
+                    rep=rep,
+                    name=name,
+                    width=width,
+                    policy=policy,
+                    folder=f"{rep:02}-{name}",
+                    verify_chunk=fixed_chunks.get(name),
+                )
             )
     meta.update(
         runs=runs,
         layer=args.layer,
         slots=args.slots,
-        budget=0 if args.compare_widths else args.budget,
+        budget=0 if args.study else args.budget,
         calibration=args.calibration,
         trace_source=str(args.routes.resolve()),
     )
@@ -260,7 +286,14 @@ def launch(args):
     for run in runs:
         policy = run["policy"]
         cfg = args.out / (policy + ".json") if policy else None
-        bench.execute(args, args.out / run["folder"], run["width"], True, stage_config=cfg)
+        bench.execute(
+            args,
+            args.out / run["folder"],
+            run["width"],
+            True,
+            stage_config=cfg,
+            verify_chunk=run["verify_chunk"],
+        )
     summarize(args.out)
 
 
@@ -345,7 +378,9 @@ def summarize(root):
     requests = read(root / "requests.json")
     raw, details, by_layer = {}, [], []
     profile = meta.get("width_profile")
-    limits = {r["dataset_index"]: r["request"]["max_tokens"] for r in requests} if profile else {}
+    chunks = meta.get("chunk_profile")
+    study = "chunk" if chunks else "width" if profile else None
+    limits = {r["dataset_index"]: r["request"]["max_tokens"] for r in requests} if study else {}
     decisions = []
     load_counts = {}
     file_metrics = FILE_METRICS if "dram_bytes" in meta else ()
@@ -357,10 +392,14 @@ def summarize(root):
             idx = d["dataset_index"]
             key = run["rep"], idx
             raw[name, key] = (d["tokens"], d["accepted_lengths"])
-            if profile and name != "ar":
+            if study and name != "ar":
                 steps = width_study.verified_rounds(
                     d, stats, limits[idx], profile if name == "adaptive" else None
                 )
+                if chunks:
+                    chunk_study.audit(
+                        d, steps, run["verify_chunk"], chunks if name == "adaptive" else None
+                    )
                 for rnd, step in enumerate(steps):
                     decisions.append(dict(group=name, rep=run["rep"], index=idx, round=rnd, **step))
             if name in ("mapped", "demand"):
@@ -433,11 +472,11 @@ def summarize(root):
         pairs.append(("mapped", "demand"))
     if "ar" in totals:
         pairs.append(("ar", "demand"))
-    if profile:
+    if study:
         keys = [key for name, key in raw if name == "adaptive"]
         pairs = [(name, "adaptive") for name in totals if name != "adaptive"]
         if decisions:
-            report.write_csv(root / "width_decisions.csv", decisions)
+            report.write_csv(root / f"{study}_decisions.csv", decisions)
     for base, candidate in pairs:
         # AR has no accepted-length sequence. Only compare its emitted tokens.
         fields = 1 if profile or base == "ar" else 2
@@ -471,8 +510,13 @@ def summarize(root):
             )
         )
     report.write_csv(root / "stage_comparison.csv", comparisons)
-    if profile:
-        report.write_csv(root / "width_summary.csv", [width_study.summary(comparisons, decisions)])
+    if study:
+        summary = width_study.summary(comparisons, decisions, study)
+        if chunks:
+            ref = f"fixed-{meta['calibrated_chunk']}"
+            ratio = next(row["speedup"] for row in comparisons if row["base"] == ref)
+            summary.update(calibrated_fixed=ref, speedup_vs_calibrated=ratio)
+        report.write_csv(root / f"{study}_summary.csv", [summary])
     print((root / "stage_comparison.csv").read_text(encoding="utf-8"))
     if not all(r["valid"] for r in comparisons):
         raise SystemExit(
@@ -524,8 +568,17 @@ def main():
     )
     r.add_argument("--slots", type=int)
     r.add_argument("--budget", type=int, default=2)
-    r.add_argument("--width", type=int, default=8)
-    r.add_argument(
+    r.add_argument("--width", type=int, choices=range(2, 33), metavar="W", default=8)
+    policies = r.add_mutually_exclusive_group()
+    policies.add_argument(
+        "--compare-chunks",
+        type=int,
+        nargs="+",
+        choices=range(1, 32),
+        metavar="C",
+        help="Calibrate verifier chunks at fixed draft width. Includes full verification.",
+    )
+    policies.add_argument(
         "--compare-widths",
         type=int,
         nargs="+",

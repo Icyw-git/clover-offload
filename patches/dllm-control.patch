@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/common/block_state.h
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,119 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -21,6 +21,7 @@
 +// [0, begin_) passed verification but becomes durable only on commit().
 +class BlockState {
 +    int chunk_;
++    bool adaptive_ = false;
 +    int begin_ = 0;
 +    VerifyStats stats_;
 +    int prefix_;
@@ -41,6 +42,12 @@
 +        if (chunk < 0 || chunk > 32) throw std::invalid_argument("CLOVER_VERIFY_CHUNK must be 0..32");
 +    }
 +
++    void select_chunk(int chunk) {
++        if (phase_ != Phase::Idle) throw std::logic_error("cannot change a running verifier");
++        chunk_ = chunk;
++        adaptive_ = true;
++    }
++    constexpr int reported_chunk() const { return adaptive_ ? -1 : chunk_; }
 +    constexpr int chunk() const { return chunk_; }
 +    constexpr bool segmented() const { return chunk_ > 0 && chunk_ < width_; }
 +    constexpr int verify_end() const {
@@ -164,7 +171,7 @@
  #include "speculative-self.h"
  #include "speculative-penalty.h"
  #include "common.h"
-@@ -115,23 +116,32 @@
+@@ -115,23 +116,33 @@
  
  self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
                                       const common_self_penalty * penalties) {
@@ -179,6 +186,7 @@
      const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
      const int nv = llama_vocab_n_tokens(vocab);
      const int width = opt.width;
++    if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");
 +    control.draft(pos, width);
 +    kv.visit(ctx, control);
      ggml_logits_selection selected{};
@@ -199,7 +207,7 @@
          return static_cast<const float *>(adjusted.data());
      };
      auto checkpoint = opt.rollback ? llama_checkpoint_masked_draft(ctx, 0, pos, width) : std::function<void()>{};
-@@ -163,38 +173,57 @@
+@@ -163,38 +174,57 @@
          restore(ctx, state, pos);
      }
      result.draft_s = seconds(t);
@@ -448,12 +456,11 @@
  #include "speculative-self.h"
  #include "speculative-penalty.h"
  #include "arg.h"
-@@ -107,11 +110,16 @@
+@@ -107,11 +110,15 @@
          text += common_token_to_piece(vocab, t, true);
          return llama_vocab_is_eog(vocab, t) || int(generated.size()) >= limit;
      };
 +    clover::BlockState control(pos, env_int("CLOVER_VERIFY_CHUNK", 0));
-+    if (control.chunk() && !opt.exact) throw std::invalid_argument("chunk verification requires greedy acceptance");
 +    clover::KvProbe kv(std::getenv("CLOVER_KV"));
      bool done = emit(pending);
      while (!done && pos < int(llama_n_ctx_seq(ctx))) {
@@ -465,7 +472,7 @@
              if (common_self_decode(ctx, { pending }, pos++, true, width == 0 && !penalized ? selection : nullptr)) {
                  ++gpu_ar;
                  pending = selected.best[0];
-@@ -123,10 +131,12 @@
+@@ -123,10 +130,12 @@
                  }
                  pending = best(logits.data(), nv);
              }
@@ -479,12 +486,12 @@
          const int n = int(round.tokens.size()) - 1;
          accepted_lengths.push_back(n);
          ++rounds;
-@@ -161,6 +171,12 @@
+@@ -161,6 +170,12 @@
          { "gpu_draft", gpu_draft },
          { "gpu_verify", gpu_verify },
          { "gpu_ar", gpu_ar },
 +        { "committed_prefix", control.prefix() },
-+        { "verification", {{"chunk",control.chunk()}, {"calls",control.stats().calls},
++        { "verification", {{"chunk",control.reported_chunk()}, {"calls",control.stats().calls},
 +             {"rows",control.stats().rows}, {"replay_rows",control.stats().replay_rows},
 +             {"trimmed_rows",control.stats().trimmed_rows}} },
 +        { "kv", {{"mode",kv.mode()}, {"checks",kv.checks}, {"windows",kv.windows},
@@ -492,7 +499,7 @@
          { "accepted_lengths", accepted_lengths },
          { "drafted", drafted },
          { "accepted", accepted },
-@@ -172,6 +188,11 @@
+@@ -172,6 +187,11 @@
  }
  
  int main(int argc, char ** argv) try {
