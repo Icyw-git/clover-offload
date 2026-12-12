@@ -1,4 +1,5 @@
 #include "expert_cache.h"
+#include "routed_batch.h"
 #include "width_policy.h"
 
 #include <array>
@@ -20,6 +21,10 @@ constexpr bool score_test() {
     return h.cost(large,1,64) < h.cost(small,1,64);
 }
 static_assert(score_test(), "width policy feedback or copy cost regression");
+constexpr int32_t sample_routes[] = {0, 1, 1, 2, 2, 3, 3, 4};
+static_assert(batch_tokens(sample_routes, 4, 2, 5, 3) == 2, "stop before exceeding capacity");
+static_assert(batch_tokens(sample_routes+4, 2, 2, 5, 3) == 2, "tail partition");
+static_assert(batch_tokens(sample_routes, 4, 2, 5, 5) == 4, "full fit");
 
 static void check(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
@@ -62,6 +67,47 @@ static void error_test() {
     throw std::runtime_error("lost copy failure");
 }
 
+static void projection_test() {
+    // A dense two-channel oracle. Different weights and inputs per route expose
+    // accidental permutation of tokens, top-k positions or resident IDs.
+    std::array<std::array<int, 2>, 3> device{};
+    ExpertCache cache(3, [&](Expert key, std::size_t slot) {
+        device[slot] = {key.id+1, 2*key.id+3};
+    });
+    check(cache.prefetch({{0,2},{0,4},{0,0}},3)==3, "seed cache");
+    cache.drain();
+    for (int t=0; t<4;) {
+        const int n = batch_tokens(sample_routes+2*t, 4-t, 2, 5, 3);
+        RoutedBatch batch(cache, 0, sample_routes+2*t, 2*n);
+        batch.wait();
+        if (!t) check(batch.demands==1 && batch.ready==2, "preserve hits before loading a miss");
+        else check(batch.ready==0, "evicted or previously consumed prefetch counted again");
+        for (int j=0; j<2*n; ++j) {
+            const int id = sample_routes[2*t+j];
+            const auto &w = device.at(batch.remapped.at(j));
+            const int x = 1 + 2*t + j;
+            check(w[0]*x+w[1] == (id+1)*x + 2*id+3, "mapped projection mismatch");
+        }
+        check(!cache.acquire({0, 9}), "in-use batch evicted");
+        t += n;
+    }
+    cache.reset();
+    check(!cache.resident({0, 3}), "request isolation");
+    check(anchor_expert({3,1,1,3})==3, "anchor ties must use first occurrence");
+}
+
+static void pending_test() {
+    std::promise<void> go;
+    auto gate = go.get_future().share();
+    ExpertCache cache(1, [&](Expert, std::size_t) { gate.wait(); });
+    cache.prefetch({{0, 1}}, 1);
+    const int32_t ids[] = {1, 1};
+    RoutedBatch batch(cache, 0, ids, 2);
+    go.set_value();
+    batch.wait();
+    check(batch.pending == 1 && !batch.ready && !batch.demands, "late copy double counted");
+}
+
 static void width_test() {
     std::vector<WidthCost> costs{{4,100,10,0.9,0,0.9}, {16,150,60,0.8,0,0.9}};
     WidthPolicy fast(costs, 1), slow(costs, 100);
@@ -75,6 +121,8 @@ static void width_test() {
 
 int main(int argc, char **argv) {
     cache_test();
+    projection_test();
+    pending_test();
     error_test();
     width_test();
     if (argc == 2) {

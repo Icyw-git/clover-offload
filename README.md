@@ -1,5 +1,61 @@
 # Clover 单卡推理实验
 
+## v4 单层专家搬运与预取
+
+本版要回答两个问题。对同一层的专家下投影，把权重从主机搬到 GPU 计算能否抵消传输开销？在计算路径相同的前提下，利用草稿路由预取能否缩短解码时间？
+
+当前是实验性实现。本地只验证了 Python 流程、补丁插入点和 C++ 静态检查，CUDA 接口使用了声明替身。尚无 GPU 编译、量化模型正确性或加速数据。examples 下的图表是早期合成回放样例。
+
+### 启动
+
+使用下节 v3 的 Linux 环境、同一个 GGUF 和同一份 dllm.cpp 提交。仅暴露一张 GPU。在项目根目录执行，已有 v3 路由和源码时可跳过第一条 Python 命令。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+python deploy.py all --fetch --smoke --out runs/check-v3
+python stage.py build
+python stage.py run --routes runs/check-v3/routes --out runs/check-v4 --smoke \
+    --layer 0 --width 8 --slots 64 --budget 2 --with-ar
+python stage.py report runs/check-v4
+```
+
+无 GPU 时可执行 `python stage.py build --plan` 和 `python -m unittest discover -s tests`。有卡时也可先执行 `python deploy.py build`、`python stage.py build`，通过自检后再下载模型。v4 从 build-clover/trace 克隆干净提交到新的 build-clover/stage，独立静态编译。指定其他目录时，build 传入 --source 和 --checkout，run 传入相同的 --checkout。重新编译已有补丁树可执行下面两条命令。若改了本项目的头文件或补丁脚本，请用新目录重新安装。
+
+```bash
+cmake --build build-clover/stage/build --parallel 8 --target llama-speculative-self
+build-clover/stage/build/bin/llama-speculative-self --clover-check
+```
+
+build 自动执行上述自检。它构造 256 个 FP32 专家、3 个 token 和每个 token 的 8 个路由，用 8 个槽位强制分批替换，再用 18 个槽位检查预取复用。每个输出元素都和主机点积比对。此测试直接调用投影模块，CPU 分发和 GGUF 量化路径还需要真实模型短跑验证。
+
+### 实验分组
+
+| 分组 | 指定层下投影 | 用途 |
+|---|---|---|
+| cpu | 保留 CPU 计算 | 测量搬运和 GPU 计算的净收益 |
+| demand | 缺失才搬运，GPU 计算 | 隔离预取的影响 |
+| prefetch | 草稿最后一个分批发出预取，GPU 计算 | 与 demand 比较 |
+| ar（可选） | 逐 token 解码，复用 demand 的搬运和缓存配置 | 估计块解码相对逐 token 的收益 |
+
+三组同一程序、--cpu-moe、禁用 op offload 和额外权重缓冲格式，固定宽度、贪心解码、rollback=0。指定层只接管解码期 blk.L.ffn_down_exps.weight，保留完整 top-8，假设 40 层、每层 256 个专家、连续主机权重、FP32 激活及输出。每次请求从空专家缓存开始。其他层、预填充、门投影和上投影保持原执行路径。缓存不足时按 token 切分，先锁定本批要用的命中槽位，再加载缺失专家。单个后台线程经锁页内存复制权重，每次复制完成才处理下一项。只允许与计算重叠，实际重叠程度需另行测量。
+
+默认从 v3 对应宽度的首轮 CPU MoE 路由取前 6 条请求做校准，按草稿中最常见的专家建立验证阶段新增专家的排序表。运行时排除已在草稿或缓存中的专家，最多预取 --budget 个。其余输入用作独立评测。--smoke 最多用 3 条、每条最多 32 个输出 token、每组一次。正式评测按轮次轮换三组顺序，默认 3 轮。使用自定义路径或校准数量时，传入匹配的 --model 和 --calibration。
+
+```bash
+python deploy.py run --out runs/full-v3
+for width in 4 8 16; do
+    python stage.py run --routes runs/full-v3/routes --out "runs/stage-${width}" \
+        --width "$width" --layer 0 --slots 64 --budget 2 --with-ar --repeats 4 || break
+done
+```
+
+### 判断结果
+
+1. 先查 stage_comparison.csv。分别检查 cpu 对 demand、demand 对 prefetch 的输出 token 和每轮接受长度。任一对不一致时该对 speedup 留空，程序返回非零，另一对单独判定。无投影调用或未发出预取也不报告相应收益。遇到 coverage mismatch，先看 runner.log 中模型放置、权重名和重打包情况。每轮应有草稿和验证各一次，部分接受且关闭回滚时另有一次重放。
+2. stage_summary.csv 给出各组总量，stage_requests.csv 保留逐请求明细。tok_s 使用首个到最后一个输出 token 的时间差，不含预填充和请求末尾排空时间。speedup 为基线总解码时间除以候选组总解码时间。slot_wait_us 包含槽位查询、调度和等待，drain_us 单列。weight_bytes 仅为该投影提交的主机到 GPU 专家权重字节，排除激活、路由、结果回传和其他算子。cpu 行的零值表示没有经本模块搬运。
+3. 每次预取按首次使用时状态只计一次。prefetch_ready 为已完成，prefetch_pending 为仍需等待，prefetch_unused 为到淘汰或请求结束都未使用。三者之和应等于 issued。timely_fraction 是 ready 占 issued 的比例。若 unused 高，先降低预算或改预测。若 pending 高，检查发出时机和队列。若 ready 高但解码未加快，重点看额外搬运、缓存污染和同步成本。
+4. 加 --with-ar 后，另看 ar 对 demand。AR 没有接受长度，只核对每条输出 token 和投影次数。speedup 大于 1 表示块解码更快，weight_byte_ratio 小于 1 表示块解码搬运的该层专家字节更少。两个指标可能方向不同，草稿、验证和重放都会产生成本。先看同宽度配对，再比较宽度 4、8、16 的 bytes_per_token、等待时间与吞吐。正式四组推荐用 4 轮平衡顺序。单层结果仍需多层验证。目前未接入直接 SSD 读取、KV 预取或整层 MoE 卸载。
+
 ## v3 快速入口
 
 本版提供动态块宽、独立 C++ 专家缓存和复制队列、CUDA 传输自检与 Linux 实验脚本。新实验优先按本节运行。下方保留旧版手动步骤，便于只跑固定宽度或离线回放。

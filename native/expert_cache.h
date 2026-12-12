@@ -87,9 +87,33 @@ class ExpertCache {
 public:
     using Loader = std::function<void(Expert, std::size_t)>;
 
-    ExpertCache(std::size_t capacity, Loader loader) : limit(capacity), load(std::move(loader)) {
+    ExpertCache(std::size_t capacity, Loader loader)
+        : limit(capacity), load(std::move(loader)), speculative(capacity) {
         if (!capacity) throw std::invalid_argument("cache requires at least one slot");
         slots.reserve(capacity);
+    }
+
+    std::size_t capacity() const { return limit; }
+
+    Lease resident(Expert key) const {
+        for (const auto &slot : slots)
+            if (slot->key == key) return slot;
+        return {};
+    }
+
+    // Only the scheduler touches this bit. Count the first demand per issued copy.
+    bool claim_prefetch(const Lease &slot) {
+        return std::exchange(speculative[slot->index], false);
+    }
+
+    void drain() const {
+        for (const auto &slot : slots) slot->wait();
+    }
+
+    // Only called between requests after all projection leases have been released.
+    void reset() {
+        drain();
+        slots.clear();
     }
 
     // Empty means all slots are leased or in flight. Callers can skip speculative work
@@ -107,9 +131,10 @@ public:
                 return s.use_count() == 1 && s->complete();
             });
             if (victim == slots.end()) return {};
-            index = (*victim)->index;
+            index = (*victim)->wait(); // propagate failed speculative transfers too
             slots.erase(victim);
         }
+        speculative[index] = false;
         auto slot = std::make_shared<Slot>(Slot{key, index, {}});
         slot->ready = queue.submit([this, key, index] { load(key, index); });
         slots.push_back(std::move(slot));
@@ -121,10 +146,10 @@ public:
         std::vector<Lease> issued;
         for (auto key : ranked) {
             if (issued.size() == budget) break;
-            if (std::any_of(slots.begin(), slots.end(),
-                            [key](const Lease &s) { return s->key == key; })) continue;
+            if (resident(key)) continue;
             auto lease = acquire(key);
             if (!lease) break;
+            speculative[lease->index] = true;
             issued.push_back(std::move(lease));
         }
         return issued.size();
@@ -133,6 +158,7 @@ public:
 private:
     std::size_t limit;
     Loader load;
+    std::vector<unsigned char> speculative;
     std::vector<Lease> slots; // LRU at front. Small, fixed-size per-layer working sets.
     CopyQueue queue; // Destroy first so outstanding jobs finish before load is destroyed.
 };

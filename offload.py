@@ -33,21 +33,31 @@ class DraftPredictor:
         self.anchor_count[anchor] += 1
         self.by_anchor[anchor].update(v - d)
 
+    def novel_score(self, anchor, e):
+        # Shrink sparse anchor estimates toward the layer's absent-in-draft prior.
+        prior = (self.verifies[e] - self.reused[e]) / max(1, self.pairs - self.seen[e])
+        return (self.by_anchor.get(anchor, {}).get(e, 0) + 2 * prior) / (
+            self.anchor_count[anchor] + 2
+        )
+
+    def ranking_table(self):
+        def ordered(anchor):
+            candidates = [e for e in self.verifies if self.novel_score(anchor, e) > 0]
+            return sorted(candidates, key=lambda e: (-self.novel_score(anchor, e), e))
+
+        return {"default": ordered(None), **{str(a): ordered(a) for a in self.anchor_count}}
+
     def rank(self, ids, resident, capacity, budget):
         """Return least-to-most valuable retained IDs and prioritized transfer IDs."""
         d = set(ids)
         # Preserve last-use order for ties, including IDs touched in this draft.
         last = {e: i for i, e in enumerate([*resident, *ids])}
         anchor = self.anchor(ids)
-        novel = self.by_anchor.get(anchor, {})
-        observations = self.anchor_count[anchor]
 
         def score(e):
             if e in d:
                 return (self.reused[e] + 1) / (self.seen[e] + 2)
-            # Shrink sparse anchor estimates toward the layer's absent-in-draft prior.
-            prior = (self.verifies[e] - self.reused[e]) / max(1, self.pairs - self.seen[e])
-            return (novel.get(e, 0) + 2 * prior) / (observations + 2)
+            return self.novel_score(anchor, e)
 
         ranked = sorted(last, key=lambda e: (score(e), last[e]))[-capacity:]
         if not budget:

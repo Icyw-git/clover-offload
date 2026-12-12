@@ -69,7 +69,7 @@ def metadata(args, runner):
     }
 
 
-def execute(args, directory, width, cpu, profile=None):
+def execute(args, directory, width, cpu, profile=None, stage_config=None):
     directory.mkdir()
     command = [
         str(args.runner.resolve()),
@@ -100,6 +100,8 @@ def execute(args, directory, width, cpu, profile=None):
     }
     if args.trace:
         settings["CLOVER_TRACE"] = str((directory / "routes.jsonl").resolve())
+    if stage_config is not None:
+        settings["CLOVER_STAGE_CONFIG"] = str(stage_config.resolve())
     if profile:
         settings["CLOVER_WIDTH_PROFILE"] = str((args.out / profile).resolve())
         settings["CLOVER_TRANSFER_US"] = str(args.transfer_us)
@@ -107,7 +109,12 @@ def execute(args, directory, width, cpu, profile=None):
         json.dumps({"argv": command, "env": settings}, indent=2), encoding="utf-8"
     )
     env = os.environ.copy()
-    for key in ("CLOVER_TRACE", "CLOVER_WIDTH_PROFILE", "CLOVER_TRANSFER_US"):
+    for key in (
+        "CLOVER_TRACE",
+        "CLOVER_WIDTH_PROFILE",
+        "CLOVER_TRANSFER_US",
+        "CLOVER_STAGE_CONFIG",
+    ):
         env.pop(key, None)
     print(directory, flush=True)
     with (directory / "runner.log").open("w") as log:
