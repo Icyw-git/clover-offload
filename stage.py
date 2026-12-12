@@ -15,6 +15,10 @@ import stage_patch
 import width_study
 
 
+PREFETCH_GROUPS = ("prefetch", "first-tile")
+FIRST_COUNTERS = ("prefetch_first_ready", "prefetch_first_pending")
+
+
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -119,6 +123,18 @@ def multi_configs(args, trace):
             layers=configs["demand"]["layers"], cache_bytes=plan.limit, budget=0
         )
     return configs, plan
+
+
+def first_tile_config(prefetch, trace):
+    """Keep the existing projection, slot plan, copy budget and storage path."""
+
+    def target(row):
+        table = allocation.ranking(trace[row["layer"]], first_tile_slots=row["slots"])
+        return dict(row, ranking=table)
+
+    if "layers" in prefetch:
+        return dict(prefetch, layers=[target(row) for row in prefetch["layers"]])
+    return target(prefetch)
 
 
 def warmup(rows, count):
@@ -237,6 +253,8 @@ def launch(args):
             name: dict(layer=args.layer, slots=args.slots, budget=budget, ranking=ranking)
             for name, budget in (("demand", 0), ("prefetch", args.budget))
         }
+    if args.compare_prefetch:
+        configs["first-tile"] = first_tile_config(configs["prefetch"], events)
     args.out.mkdir(parents=True)
     write(args.out / "requests.json", warm + test)
     if args.layers:
@@ -313,11 +331,15 @@ def validate(record, name, slots, data):
         raise ValueError(
             f"{name}: down projection coverage mismatch, expected {expected}. Check CPU placement and repacking."
         )
-    if name != "prefetch" and data["issued"]:
+    if name not in PREFETCH_GROUPS and data["issued"]:
         raise ValueError("Unexpected prefetch in demand-only group")
     outcomes = [data[f"prefetch_{k}"] for k in ("ready", "pending", "unused")]
     if min(outcomes) < 0 or sum(outcomes) != data["issued"]:
         raise ValueError("Inconsistent prefetch outcomes")
+    if name == "first-tile" or any(k in data for k in FIRST_COUNTERS):
+        for key, total in zip(FIRST_COUNTERS, outcomes):
+            if not 0 <= data.get(key, -1) <= total:
+                raise ValueError("Inconsistent first-tile prefetch outcomes")
     size = data["bytes_per_expert"]
     if (
         size <= 0
@@ -384,6 +406,7 @@ def summarize(root):
     decisions = []
     load_counts = {}
     file_metrics = FILE_METRICS if "dram_bytes" in meta else ()
+    first_metrics = FIRST_COUNTERS if any(r["name"] == "first-tile" for r in meta["runs"]) else ()
     totals = defaultdict(lambda: defaultdict(float))
     for run in meta["runs"]:
         name = run["name"]
@@ -426,6 +449,7 @@ def summarize(root):
                 "weight_bytes",
                 "slot_wait_us",
                 "drain_us",
+                *first_metrics,
                 *file_metrics,
             ):
                 row[col] = sum(stat.get(col, 0) for stat in stats.values())
@@ -448,6 +472,14 @@ def summarize(root):
                 ),
             )
         )
+        if first_metrics:
+            write_rows[-1].update(
+                first_ready_fraction=report.ratio(counts["prefetch_first_ready"], counts["issued"]),
+                first_use_fraction=report.ratio(
+                    counts["prefetch_first_ready"] + counts["prefetch_first_pending"],
+                    counts["issued"],
+                ),
+            )
         if file_metrics:
             write_rows[-1].update(
                 dram_hit_rate=report.ratio(
@@ -466,6 +498,8 @@ def summarize(root):
     comparisons = []
     keys = [key for name, key in raw if name == "cpu"]
     pairs = [("cpu", "demand"), ("demand", "prefetch")]
+    if "first-tile" in totals:
+        pairs.extend([("demand", "first-tile"), ("prefetch", "first-tile")])
     if "uniform" in totals:
         pairs.append(("uniform", "demand"))
     if "mapped" in totals:
@@ -493,7 +527,8 @@ def summarize(root):
             and a["seconds"]
             and b["seconds"]
             and b["calls"]
-            and (candidate != "prefetch" or b["issued"])
+            and (candidate not in PREFETCH_GROUPS or b["issued"])
+            and (base not in PREFETCH_GROUPS or a["issued"])
         )
         comparisons.append(
             dict(
@@ -570,6 +605,11 @@ def main():
     r.add_argument("--budget", type=int, default=2)
     r.add_argument("--width", type=int, choices=range(2, 33), metavar="W", default=8)
     policies = r.add_mutually_exclusive_group()
+    policies.add_argument(
+        "--compare-prefetch",
+        action="store_true",
+        help="Compare draft predictions targeting full verification and its first tile",
+    )
     policies.add_argument(
         "--compare-chunks",
         type=int,

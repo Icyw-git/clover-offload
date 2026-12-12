@@ -37,6 +37,8 @@ def runner(command, env, **kwargs):
                 issued=issued,
                 prefetch_ready=issued,
                 prefetch_pending=0,
+                prefetch_first_ready=issued,
+                prefetch_first_pending=0,
                 prefetch_unused=0,
                 slot_wait_us=100,
                 drain_us=2,
@@ -188,6 +190,28 @@ class Stage(unittest.TestCase):
         self.assertEqual(float(pair["weight_byte_ratio"]), 1.0)
         self.change("ar", lambda d: d.update(tokens=[7, 8, 4]))
         with self.assertRaises(SystemExit):
+            stage.summarize(self.out)
+
+    def test_prefetch_pair_uses_identical_resources(self):
+        self.multi("--dram-mib", "1", "--compare-prefetch")
+        full = stage.read(self.out / "prefetch.json")
+        first = stage.read(self.out / "first-tile.json")
+        # All positions of this mock route are identical, so even the rankings match.
+        self.assertEqual(first, full)
+        with (self.out / "stage_comparison.csv").open() as f:
+            pairs = {(r["base"], r["candidate"]) for r in csv.DictReader(f)}
+        self.assertIn(("prefetch", "first-tile"), pairs)
+        self.assertIn(("demand", "first-tile"), pairs)
+        with (self.out / "stage_summary.csv").open() as f:
+            rows = {r["group"]: r for r in csv.DictReader(f)}
+        self.assertEqual(float(rows["first-tile"]["first_ready_fraction"]), 1.0)
+        self.assertEqual(float(rows["prefetch"]["first_use_fraction"]), 1.0)
+        self.assertEqual(rows["demand"]["first_use_fraction"], "")
+
+    def test_first_tile_counters_are_subsets(self):
+        self.launch("--compare-prefetch")
+        self.change("first-tile", lambda d: d["stage"].update(prefetch_first_pending=1))
+        with self.assertRaisesRegex(ValueError, "first-tile"):
             stage.summarize(self.out)
 
     def multi(self, *args):

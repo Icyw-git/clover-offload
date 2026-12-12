@@ -32,6 +32,8 @@ struct RoutedBatch {
     int distinct = 0;
     int ready = 0;
     int pending = 0;
+    int latest_ready = 0;
+    int latest_pending = 0;
 
     RoutedBatch(ExpertCache &cache, int layer, const int32_t *ids, int size) {
         // Protect all hits before a miss can evict a required expert.
@@ -44,11 +46,15 @@ struct RoutedBatch {
             touched[id] = true;
             ++distinct;
             pin = cache.resident({layer, id});
-            if (!pin) missing.push_back({layer, id});
-            if (pins[id] && cache.claim_prefetch(pins[id])) {
-                if (pins[id]->complete()) ++ready;
-                else ++pending;
+            if (!pin) {
+                missing.push_back({layer, id});
+                continue;
             }
+            const auto claim = cache.claim_prefetch(pin);
+            if (claim == ExpertCache::Claim::None) continue;
+            const bool complete = pin->complete();
+            ++(complete ? ready : pending);
+            if (claim == ExpertCache::Claim::Latest) ++(complete ? latest_ready : latest_pending);
         }
         demands = static_cast<int>(missing.size());
         cache.demand(missing);

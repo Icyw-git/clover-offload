@@ -100,6 +100,7 @@ struct Transfer {
 struct Stats {
     size_t calls = 0, tiles = 0, distinct = 0, demand = 0, issued = 0;
     size_t ready = 0, pending = 0;
+    size_t first_ready = 0, first_pending = 0;
     size_t draft = 0, verify = 0, replay = 0, ar = 0;
     double wait_us = 0;
 };
@@ -115,6 +116,7 @@ class Projection {
     std::shared_ptr<Transfer> transfer;
     FileStats io;
     ExpertCache cache; // drain before destroying io or CUDA storage
+    bool after_draft = false;
 
 public:
     Stats stats;
@@ -142,6 +144,7 @@ public:
 
     void reset() {
         cache.reset();
+        after_draft = false;
         stats = {};
         io = {};
     }
@@ -182,6 +185,13 @@ public:
             stats.demand += batch.demands;
             stats.ready += batch.ready;
             stats.pending += batch.pending;
+            // This layer issues at the end of draft. Only the next tile has
+            // the first verifier deadline, including when verification is split.
+            if (after_draft) {
+                stats.first_ready += batch.latest_ready;
+                stats.first_pending += batch.latest_pending;
+                after_draft = false;
+            }
             ++stats.tiles;
             ggml_backend_tensor_set(g->x, static_cast<const unsigned char *>(x->data)+start*x->nb[2],
                                     0, ggml_nbytes(g->x));
@@ -196,6 +206,7 @@ public:
                         candidates.push_back({layer, e});
                 }
                 stats.issued += cache.prefetch(candidates, budget);
+                after_draft = true;
             }
             require(ggml_backend_graph_compute(backend, g->graph) == GGML_STATUS_SUCCESS,
                     "CUDA projection failed");
@@ -221,6 +232,7 @@ public:
         Json result = {{"calls",stats.calls},{"tiles",stats.tiles},{"distinct",stats.distinct},
                 {"demand",stats.demand},{"issued",stats.issued},{"slot_wait_us",stats.wait_us},
                 {"prefetch_ready",stats.ready},{"prefetch_pending",stats.pending},
+                {"prefetch_first_ready",stats.first_ready},{"prefetch_first_pending",stats.first_pending},
                 {"prefetch_unused",stats.issued-stats.ready-stats.pending},
                 {"drain_us",drain},{"weight_bytes",(stats.demand+stats.issued)*bytes},
                 {"bytes_per_expert",bytes},{"weight_cache_bytes",bytes*cache.capacity()}};

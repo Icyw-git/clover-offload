@@ -123,9 +123,12 @@ public:
         return {};
     }
 
-    // Only the scheduler touches this bit. Count the first demand per issued copy.
-    bool claim_prefetch(const Lease &slot) {
-        return std::exchange(speculative[slot->index], false);
+    // A previous round's unclaimed copy may still be resident.
+    enum class Claim { None, Earlier, Latest };
+    Claim claim_prefetch(const Lease &slot) {
+        const auto issued = std::exchange(speculative[slot->index], 0);
+        if (!issued) return Claim::None;
+        return issued == wave ? Claim::Latest : Claim::Earlier;
     }
 
     void drain() const {
@@ -164,6 +167,7 @@ public:
     }
 
     std::size_t prefetch(const std::vector<Expert> &ranked, std::size_t budget) {
+        ++wave; // Even an empty prediction closes the previous round.
         std::vector<Expert> selected;
         for (auto key : ranked) {
             if (selected.size() == budget) break;
@@ -194,7 +198,7 @@ private:
         if (copies.empty()) return 0;
         auto ready = queue->submit([this, copies] { load(copies); });
         for (const auto &copy : copies) {
-            speculative[copy.slot] = prediction;
+            speculative[copy.slot] = prediction ? wave : 0;
             slots.push_back(std::make_shared<Slot>(Slot{copy.key, copy.slot, ready}));
         }
         return copies.size();
@@ -202,7 +206,8 @@ private:
 
     std::size_t limit;
     BatchLoader load;
-    std::vector<unsigned char> speculative;
+    std::vector<std::size_t> speculative;
+    std::size_t wave = 0;
     std::vector<Lease> slots; // LRU at front. Small, fixed-size per-layer working sets.
     std::shared_ptr<CopyQueue> queue;
 };

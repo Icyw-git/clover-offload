@@ -51,6 +51,8 @@ def launch(args):
     python = sys.executable
     model = args.model.resolve()
     widths = [args.stage_trace] if args.stage_trace else sorted(set(args.widths))
+    if args.trace_ar and not args.stage_trace:
+        raise ValueError("--trace-ar requires --stage-trace")
     if not args.stage_trace and len(widths) < 2:
         raise ValueError("Provide two or more candidate widths")
 
@@ -196,6 +198,7 @@ def launch(args):
         build / "trace/build/bin/llama-speculative-self",
         "--trace",
         *(["--cpu-trace-only"] if args.stage_trace else []),
+        *(["--trace-ar"] if args.trace_ar else []),
         "--warmup",
         0,
         "--repeats",
@@ -277,6 +280,7 @@ def main():
     p.add_argument(
         "--widths", type=int, nargs="+", choices=range(2, 33), metavar="W", default=[4, 8, 16]
     )
+    p.add_argument("--trace-ar", action="store_true", help="Pair --stage-trace with AR routes")
     p.add_argument("--no-plots", action="store_true")
     p.add_argument(
         "--smoke",

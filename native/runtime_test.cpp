@@ -176,6 +176,20 @@ static void projection_test() {
     check(anchor_expert({3,1,1,3})==3, "anchor ties must use first occurrence");
 }
 
+static void claim_test() {
+    ExpertCache cache(4, [](Expert, std::size_t) {});
+    cache.prefetch({{0, 1}, {0, 2}}, 2);
+    cache.prefetch({{0, 3}}, 1);
+    cache.drain();
+    const int32_t ids[] = {1, 3, 3};
+    RoutedBatch batch(cache, 0, ids, 3);
+    check(batch.ready == 2 && batch.latest_ready == 1, "mixed prefetch rounds");
+    cache.prefetch({}, 1);
+    const int32_t more[] = {1, 2};
+    RoutedBatch next(cache, 0, more, 2);
+    check(next.ready == 1 && !next.latest_ready, "empty prediction and repeated hits");
+}
+
 static void pending_test() {
     std::promise<void> go;
     auto gate = go.get_future().share();
@@ -255,6 +269,7 @@ int main(int argc, char **argv) {
     invalid_window_test();
     cache_test();
     projection_test();
+    claim_test();
     pending_test();
     shared_queue_test();
     file_cache_test();

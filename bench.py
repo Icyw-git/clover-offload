@@ -161,10 +161,13 @@ def run(args):
         if max(args.verify_chunks) >= max(widths):
             raise ValueError("Each verification chunk must split at least one draft width")
     matrix = groups(widths)
+    if args.trace_ar and not args.cpu_trace_only:
+        raise ValueError("--trace-ar requires --cpu-trace-only")
     if args.cpu_trace_only:
         if not args.trace:
             raise ValueError("--cpu-trace-only requires --trace")
-        widths = widths[1:]
+        if not args.trace_ar:
+            widths = widths[1:]
         matrix = [(f"cpu-{w}", w, True) for w in widths]
     if args.adaptive:
         if args.trace or args.rollback:
@@ -276,6 +279,7 @@ def main():
         help="CPU: compare segmented verification with full verification and AR",
     )
     p.add_argument("--trace", action="store_true", help="Collect expert routes, exclude timings")
+    p.add_argument("--trace-ar", action="store_true", help="Include AR in the CPU MoE trace")
     p.add_argument(
         "--cpu-trace-only", action="store_true", help="Collect CPU MoE block routes only"
     )

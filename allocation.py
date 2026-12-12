@@ -56,12 +56,15 @@ def observations(root, width, layers, count, *, synthetic=False):
     return trace, test, heldout, meta
 
 
-def ranking(events):
+def ranking(events, *, first_tile_slots=None):
+    """Learn from draft/verify pairs. Optionally target the first GGML tile only."""
     model = DraftPredictor()
     for _, phase, ids in events:
         if phase == "draft":
             draft = ids
         elif phase == "verify":
+            if first_tile_slots is not None:
+                ids = next(tiles(ids, first_tile_slots))
             model.fit(draft, ids)
     if not model.pairs:
         raise ValueError("No matched draft and verify observations in calibration split")

@@ -67,6 +67,7 @@ inline void self_test() {
         check(weights, output);
         require(p.stats.demand == 16 && p.stats.ready + p.stats.pending == 2,
                 "failed to reuse prefetched weights");
+        require(p.stats.first_ready + p.stats.first_pending == 2, "first tile accounting");
     }
     {
         // Force device eviction and reuse the first eight host entries.

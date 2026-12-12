@@ -1,5 +1,58 @@
 # Clover 单卡推理实验
 
+## v12 逐 token 与整块推理的专家搬运对照
+
+本轮固定草拟宽度和整块验证，在同一批输出上对比 AR 与 Block 的专家权重流量。研究对象限于所选层的 MoE down projection。计数不包含 attention、KV、其他投影或提示词预填充。沿用 v10 的 dllm.cpp 固定提交。stage 补丁新增预取归因，CPU 控制补丁与 v11 相同。构建时只应用一份补丁。
+
+### CPU 上复现
+
+在项目根目录运行，输出路径请用新目录。
+
+```bash
+python -B -m unittest discover -s tests
+python -B reuse_demo.py --out runs/reuse-demo
+```
+
+examples/v12/synthetic_runs.csv 给出逐种子结果，synthetic_summary.csv 将三个种子的次数相加后计算比值。实验从头构造并重新读取与路由采集程序同格式的 JSONL。种子 19、20、21 各含 6 个校准和 3 个留出请求，每个请求有 16 个解码 token。40 层，top-8，W = 8，每层 8、12、16、32、64 个设备槽。每次最多预取 2 个专家。每轮提交 K = 2、4、8 行，含旧 pending，对应接受 1、3、7 个提议。合计 3 × 3 × 5 × 4 = 180 条策略记录。
+
+每个种子先生成一条固定的因果路由序列。AR、已接受的 Verify 前缀和回放复用序列中相同位置的专家 ID。Draft 和被拒后缀使用额外随机路由。改变 K 不改变 AR 序列。这里的合成数据用于检验统计口径，未拟合 Clover 的真实接受率或路由分布。默认每个专家按 786432 字节换算，实际应用需按 GGUF 中的权重跨度设置。这里统计设备载入次数，无法据此推算物理磁盘读取次数或 GPU 延迟。
+
+| 每层槽位 | 每轮提交 K | Verify 与回放 / AR | 加上 Draft 后 / AR |
+| ---: | ---: | ---: | ---: |
+| 16 | 2 | 4.042 | 7.302 |
+| 16 | 4 | 2.399 | 4.106 |
+| 16 | 8 | 0.816 | 1.743 |
+| 64 | 2 | 1.666 | 3.626 |
+| 64 | 4 | 0.980 | 2.251 |
+| 64 | 8 | 0.616 | 1.502 |
+
+表中为按需加载组。15 个组合中没有一个整轮流量低于 AR。K = 8、64 槽时，每个 Verify 分批内的去重专家平均对应 2.38 次路由，但草拟又引入了额外流量。draft_break_even = (AR 搬运次数 − Verify 与回放搬运次数) / Draft 搬运次数。在保持验证阶段流量不变的假设下，这个例子中 Draft 只能保留当前流量的 43.3% 才能与 AR 持平。负数表示即使草拟零搬运也无法持平。改变草拟可能改变缓存状态，这个指标仅作敏感性分析。
+
+### 预取是否有用
+
+- demand 按需加载。prefetch 由本层 Draft 中频次最高的专家预测整次 Verify 需要且未在 Draft 出现的专家。first-tile 只用 Verify 首个可装入设备槽位的完整 token 批次做校准目标。运行时两种预测都只读取当前 Draft、已冻结的校准表和缓存状态。两个目标在整轮装得下时相同。
+- reuse.py 复现 C++ 的整 token 分批、批内去重、先保护命中槽位再加载和按首次出现顺序更新 LRU。只在最后一个 Draft 批次仍占用槽位时发起预取。按请求重置缓存。离线假设所有复制在本层下次访问前完成，未模拟异步队列占用和传输延迟。真实在途复制可能改变槽位淘汰顺序。
+- first_used 只统计本轮预取且首批 Verify 就使用的专家。later_used 包括以后才被使用的复制，unused 包括用前被淘汰或请求结束时未使用的复制。对每个批次逐专家与 demand 对齐。avoided 是避免的按需加载，induced 是新出现的按需加载。相对 demand 增加的总搬运次数为 issued − avoided + induced。
+- 例子中 K = 8、12 槽时首批使用率从整轮预测的 84.9% 升至 88.8%，额外搬运从 182 次降至 155 次。16 槽时却从 85.1% 降至 83.5%。8 槽时最后一个完整 top-8 已占满所有槽，两个预取组都没有发出复制。不能把未启用预取的样本视为加速结果。
+- C++ 对每轮预取单独标记，即使本轮没有发出复制也更新标记。stage_summary.csv 的 first_use_fraction 包括首批命中的已就绪和仍在途复制，first_ready_fraction 只计首次访问时已经就绪的部分。每份复制只记一次。实际性能需联合检查 stage_comparison.csv 的 valid、speedup 和 weight_byte_ratio。
+
+### 单卡采集与离线回放
+
+以下命令用于已有 CUDA 的 Linux 环境。先按 v7 的准备步骤安装依赖。--fetch 允许下载缺失的 GGUF。--smoke 限制请求规模，仅供联调。
+
+```bash
+python deploy.py all --stage-trace 8 --trace-ar --fetch --smoke --out runs/v12-inputs
+python reuse.py runs/v12-inputs/routes --width 8 --slots 8 12 16 32 64 --budget 2 --out runs/reuse
+python stage.py build --source build-clover/trace --checkout build-clover/stage-v12
+python stage.py run --checkout build-clover/stage-v12 --routes runs/v12-inputs/routes \
+    --width 8 --layer 0 --slots 12 --budget 2 --compare-prefetch --with-ar --smoke --out runs/check-v12
+python stage.py report runs/check-v12
+```
+
+reuse.py 只分析第 0 次 CPU MoE 采样，排除预热，校准集与留出集分开。默认核对每个留出请求的 AR 和 Block 输出 token，要求 rollback = 0，完整整块验证。旧的纯 Block 采样目录可用 --block-only，AR 相关比值留空。输出 manifest.json、layers.csv 和 summary.csv。routes_per_unique 按整轮 Verify 去重，routes_per_tiled 按设备槽位限制分批去重。按实际发出的解码 token 数计算单位流量，排除首个预填充输出。采集钩子会引起同步，吞吐量只能从单独的 stage.py run 测量。
+
+多层文件读取实验把 --layer 0 --slots 12 换成 --layers 0 1 --cache-mib 20 --dram-mib 256，实际每层槽位以 allocation.csv 为准。对齐离线结果时请逐层使用相同槽位数、专家字节数和校准切分。--compare-prefetch 与动态宽度、动态验证段长实验互斥。正式测量时去掉两处 --smoke 并换新输出目录。
+
 ## v11 按专家搬运成本动态选择验证段长
 
 目标是区分两个问题。把一次验证拆成若干段能否减少浪费？已经用校准数据选好固定段长后，逐轮调整还有多少增益？v11 沿用 v10 固定的 dllm.cpp 提交和 greedy 自推测路径。默认仍为整块验证。动态段长只在 stage.py run --compare-chunks 实验中启用。

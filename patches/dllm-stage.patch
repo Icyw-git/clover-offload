@@ -475,7 +475,7 @@
 +set_property(TARGET llama-speculative-self APPEND PROPERTY LINK_LIBRARIES CUDA::cudart Threads::Threads)
 --- /dev/null
 +++ b/examples/speculative-self/expert_cache.h
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,214 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -601,9 +601,12 @@
 +        return {};
 +    }
 +
-+    // Only the scheduler touches this bit. Count the first demand per issued copy.
-+    bool claim_prefetch(const Lease &slot) {
-+        return std::exchange(speculative[slot->index], false);
++    // A previous round's unclaimed copy may still be resident.
++    enum class Claim { None, Earlier, Latest };
++    Claim claim_prefetch(const Lease &slot) {
++        const auto issued = std::exchange(speculative[slot->index], 0);
++        if (!issued) return Claim::None;
++        return issued == wave ? Claim::Latest : Claim::Earlier;
 +    }
 +
 +    void drain() const {
@@ -642,6 +645,7 @@
 +    }
 +
 +    std::size_t prefetch(const std::vector<Expert> &ranked, std::size_t budget) {
++        ++wave; // Even an empty prediction closes the previous round.
 +        std::vector<Expert> selected;
 +        for (auto key : ranked) {
 +            if (selected.size() == budget) break;
@@ -672,7 +676,7 @@
 +        if (copies.empty()) return 0;
 +        auto ready = queue->submit([this, copies] { load(copies); });
 +        for (const auto &copy : copies) {
-+            speculative[copy.slot] = prediction;
++            speculative[copy.slot] = prediction ? wave : 0;
 +            slots.push_back(std::make_shared<Slot>(Slot{copy.key, copy.slot, ready}));
 +        }
 +        return copies.size();
@@ -680,7 +684,8 @@
 +
 +    std::size_t limit;
 +    BatchLoader load;
-+    std::vector<unsigned char> speculative;
++    std::vector<std::size_t> speculative;
++    std::size_t wave = 0;
 +    std::vector<Lease> slots; // LRU at front. Small, fixed-size per-layer working sets.
 +    std::shared_ptr<CopyQueue> queue;
 +};
@@ -796,7 +801,7 @@
 +} // namespace clover
 --- /dev/null
 +++ b/examples/speculative-self/ggml_stage.h
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,504 @@
 +#pragma once
 +
 +// Experimental standalone-runner adapter. Selected CPU MoE down projections,
@@ -899,6 +904,7 @@
 +struct Stats {
 +    size_t calls = 0, tiles = 0, distinct = 0, demand = 0, issued = 0;
 +    size_t ready = 0, pending = 0;
++    size_t first_ready = 0, first_pending = 0;
 +    size_t draft = 0, verify = 0, replay = 0, ar = 0;
 +    double wait_us = 0;
 +};
@@ -914,6 +920,7 @@
 +    std::shared_ptr<Transfer> transfer;
 +    FileStats io;
 +    ExpertCache cache; // drain before destroying io or CUDA storage
++    bool after_draft = false;
 +
 +public:
 +    Stats stats;
@@ -941,6 +948,7 @@
 +
 +    void reset() {
 +        cache.reset();
++        after_draft = false;
 +        stats = {};
 +        io = {};
 +    }
@@ -981,6 +989,13 @@
 +            stats.demand += batch.demands;
 +            stats.ready += batch.ready;
 +            stats.pending += batch.pending;
++            // This layer issues at the end of draft. Only the next tile has
++            // the first verifier deadline, including when verification is split.
++            if (after_draft) {
++                stats.first_ready += batch.latest_ready;
++                stats.first_pending += batch.latest_pending;
++                after_draft = false;
++            }
 +            ++stats.tiles;
 +            ggml_backend_tensor_set(g->x, static_cast<const unsigned char *>(x->data)+start*x->nb[2],
 +                                    0, ggml_nbytes(g->x));
@@ -995,6 +1010,7 @@
 +                        candidates.push_back({layer, e});
 +                }
 +                stats.issued += cache.prefetch(candidates, budget);
++                after_draft = true;
 +            }
 +            require(ggml_backend_graph_compute(backend, g->graph) == GGML_STATUS_SUCCESS,
 +                    "CUDA projection failed");
@@ -1020,6 +1036,7 @@
 +        Json result = {{"calls",stats.calls},{"tiles",stats.tiles},{"distinct",stats.distinct},
 +                {"demand",stats.demand},{"issued",stats.issued},{"slot_wait_us",stats.wait_us},
 +                {"prefetch_ready",stats.ready},{"prefetch_pending",stats.pending},
++                {"prefetch_first_ready",stats.first_ready},{"prefetch_first_pending",stats.first_pending},
 +                {"prefetch_unused",stats.issued-stats.ready-stats.pending},
 +                {"drain_us",drain},{"weight_bytes",(stats.demand+stats.issued)*bytes},
 +                {"bytes_per_expert",bytes},{"weight_cache_bytes",bytes*cache.capacity()}};
@@ -1433,7 +1450,7 @@
 +} // namespace clover
 --- /dev/null
 +++ b/examples/speculative-self/routed_batch.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,86 @@
 +#pragma once
 +
 +#include "expert_cache.h"
@@ -1468,6 +1485,8 @@
 +    int distinct = 0;
 +    int ready = 0;
 +    int pending = 0;
++    int latest_ready = 0;
++    int latest_pending = 0;
 +
 +    RoutedBatch(ExpertCache &cache, int layer, const int32_t *ids, int size) {
 +        // Protect all hits before a miss can evict a required expert.
@@ -1480,11 +1499,15 @@
 +            touched[id] = true;
 +            ++distinct;
 +            pin = cache.resident({layer, id});
-+            if (!pin) missing.push_back({layer, id});
-+            if (pins[id] && cache.claim_prefetch(pins[id])) {
-+                if (pins[id]->complete()) ++ready;
-+                else ++pending;
++            if (!pin) {
++                missing.push_back({layer, id});
++                continue;
 +            }
++            const auto claim = cache.claim_prefetch(pin);
++            if (claim == ExpertCache::Claim::None) continue;
++            const bool complete = pin->complete();
++            ++(complete ? ready : pending);
++            if (claim == ExpertCache::Claim::Latest) ++(complete ? latest_ready : latest_pending);
 +        }
 +        demands = static_cast<int>(missing.size());
 +        cache.demand(missing);
@@ -1629,7 +1652,7 @@
          results.open(path);
 --- /dev/null
 +++ b/examples/speculative-self/stage_check.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +#pragma once
 +
 +#include "ggml_stage.h"
@@ -1699,6 +1722,7 @@
 +        check(weights, output);
 +        require(p.stats.demand == 16 && p.stats.ready + p.stats.pending == 2,
 +                "failed to reuse prefetched weights");
++        require(p.stats.first_ready + p.stats.first_pending == 2, "first tile accounting");
 +    }
 +    {
 +        // Force device eviction and reuse the first eight host entries.

@@ -117,6 +117,12 @@ class Benchmark(unittest.TestCase):
             json.loads((self.out / "manifest.json").read_text())["runs"][4]["name"], "gpu-16"
         )
 
+    def test_cpu_ar_pair(self):
+        self.launch("--trace", "--cpu-trace-only", "--trace-ar", "--widths", "8")
+        meta = json.loads((self.out / "manifest.json").read_text())
+        self.assertEqual(meta["widths"], [0, 8])
+        self.assertEqual([r["name"] for r in meta["runs"]], ["cpu-0", "cpu-8", "cpu-8", "cpu-0"])
+
     def test_divergent_outputs(self):
         with patch.dict(os.environ, MISMATCH="1"), self.assertRaises(SystemExit):
             self.launch()
