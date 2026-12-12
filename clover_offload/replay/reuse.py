@@ -6,10 +6,10 @@ from itertools import groupby
 import json
 from pathlib import Path
 
-import allocation
-from offload import DraftPredictor
-from replay import passes
-from report import decode_phases, ratio, results, write_csv
+from clover_offload.models import allocation
+from clover_offload.models.offload import DraftPredictor
+from clover_offload.replay.replay import passes
+from clover_offload.studies.report import decode_phases, ratio, results, write_csv
 
 
 def issue(cache, draft, pinned, table, slots, budget, rnd):

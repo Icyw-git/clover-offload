@@ -10,10 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import bench
-import replay
-import report
-from instrument import instrument
+from clover_offload.runtime import bench
+from clover_offload.replay import replay
+from clover_offload.studies import report
+from clover_offload.runtime.instrument import instrument
 
 
 def fake_runner(command, env, **kwargs):

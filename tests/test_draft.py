@@ -2,11 +2,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import allocation
-import demo
-import draft_replay as replay
-import draft_study
-from reuse import read_trace
+from clover_offload.models import allocation
+from clover_offload.replay import demo
+from clover_offload.replay import draft_replay as replay
+from clover_offload.studies import draft_study
+from clover_offload.replay.reuse import read_trace
 
 
 class DraftReplay(unittest.TestCase):

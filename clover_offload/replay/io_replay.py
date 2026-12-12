@@ -14,10 +14,10 @@ from statistics import mean, median
 import tempfile
 from time import perf_counter
 
-from allocation import tiles
-from demo import route
-from report import write_csv
-from storage import HostCache, Tensor
+from clover_offload.models.allocation import tiles
+from clover_offload.replay.demo import route
+from clover_offload.studies.report import write_csv
+from clover_offload.models.storage import HostCache, Tensor
 
 
 def digest(data):

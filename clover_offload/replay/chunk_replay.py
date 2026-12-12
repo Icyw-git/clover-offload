@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 import tempfile
 
-from chunk_study import Policy, best_fixed, fit
-from io_replay import fixture, open_replay
-from report import verification_work, write_csv
-from verify_io import LAYERS, events, workload
+from clover_offload.studies.chunk_study import Policy, best_fixed, fit
+from clover_offload.replay.io_replay import fixture, open_replay
+from clover_offload.studies.report import verification_work, write_csv
+from clover_offload.replay.verify_io import LAYERS, events, workload
 
 
 @dataclass(frozen=True)

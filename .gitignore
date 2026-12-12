@@ -1,8 +1,11 @@
 .venv/
 __pycache__/
 *.pyc
+*.egg-info/
+.pytest_cache/
 models/
 build-clover/
+build-native/
 runs/
 dllm.cpp/
 dllm-trace/

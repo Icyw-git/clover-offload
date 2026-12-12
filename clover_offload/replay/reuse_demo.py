@@ -6,9 +6,9 @@ from itertools import groupby
 from pathlib import Path
 import tempfile
 
-import demo
-from report import ratio, write_csv
-from reuse import study, traffic_ratios
+from clover_offload.replay import demo
+from clover_offload.studies.report import ratio, write_csv
+from clover_offload.replay.reuse import study, traffic_ratios
 
 
 def run(out, seeds=(19, 20, 21)):

@@ -5,10 +5,10 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import demo
-from offload import Config
-from replay import replay
-from report import write_csv
+from clover_offload.replay import demo
+from clover_offload.models.offload import Config
+from clover_offload.replay.replay import replay
+from clover_offload.studies.report import write_csv
 
 
 def sweep(root):

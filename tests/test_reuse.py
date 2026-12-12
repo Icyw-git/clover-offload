@@ -4,10 +4,10 @@ import random
 import tempfile
 import unittest
 
-import allocation
-import demo
-import reuse
-import stage
+from clover_offload.models import allocation
+from clover_offload.replay import demo
+from clover_offload.replay import reuse
+from clover_offload.runtime import stage
 
 
 class Reuse(unittest.TestCase):

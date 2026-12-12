@@ -3,7 +3,7 @@
 from collections import defaultdict
 import json
 
-import report
+from clover_offload.studies import report
 
 
 def add_option(parser):

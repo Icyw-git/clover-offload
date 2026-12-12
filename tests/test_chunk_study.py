@@ -2,9 +2,9 @@ import tempfile
 from pathlib import Path
 import unittest
 
-import chunk_replay
-import chunk_study
-import report
+from clover_offload.replay import chunk_replay
+from clover_offload.studies import chunk_study
+from clover_offload.studies import report
 
 
 def candidate(chunk, core, access):

@@ -6,8 +6,8 @@ from itertools import groupby
 import json
 from pathlib import Path
 
-from offload import Config, DraftPredictor, Timeline, metrics
-from report import ratio, results, write_csv
+from clover_offload.models.offload import Config, DraftPredictor, Timeline, metrics
+from clover_offload.studies.report import ratio, results, write_csv
 
 
 def passes(path, requests, measured, layers=40):

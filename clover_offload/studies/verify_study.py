@@ -5,7 +5,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
-import report
+from clover_offload.studies import report
 
 
 def arms(widths, chunks):

@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import isfinite
 
-from report import ratio
+from clover_offload.studies.report import ratio
 
 
 class DraftPredictor:

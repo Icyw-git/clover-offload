@@ -3,9 +3,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from allocation import demand_loads
-from io_replay import fixture, replay, workload
-from storage import HostCache, Tensor, spans
+from clover_offload.models.allocation import demand_loads
+from clover_offload.replay.io_replay import fixture, replay, workload
+from clover_offload.models.storage import HostCache, Tensor, spans
 
 
 class FileCacheTest(unittest.TestCase):

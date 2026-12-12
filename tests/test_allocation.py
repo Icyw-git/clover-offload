@@ -2,7 +2,7 @@ from itertools import product
 import random
 import unittest
 
-import allocation as a
+from clover_offload.models import allocation as a
 
 
 def event(index, *starts):

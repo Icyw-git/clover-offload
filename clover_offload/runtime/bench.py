@@ -10,10 +10,11 @@ import shutil
 import subprocess
 import sys
 
-import report
-import draft_study
-import kv_study
-import verify_study
+from clover_offload.paths import PROMPTS_PATH
+from clover_offload.studies import report
+from clover_offload.studies import draft_study
+from clover_offload.studies import kv_study
+from clover_offload.studies import verify_study
 
 
 def prepare(args):
@@ -279,7 +280,7 @@ def main():
     sub = parser.add_subparsers(required=True)
     p = sub.add_parser("prepare", help="Convert user prompts to fixed chat token IDs")
     p.add_argument("--tokenizer", default="Diffuspace/Clover-35B-A3B-Preview")
-    p.add_argument("--prompts", type=Path, default=Path(__file__).with_name("prompts.jsonl"))
+    p.add_argument("--prompts", type=Path, default=PROMPTS_PATH)
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--output", type=Path, default=Path("requests.json"))
     p.set_defaults(func=prepare)

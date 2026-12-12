@@ -9,9 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import bench
-import stage
-import stage_patch
+from clover_offload.runtime import bench
+from clover_offload.runtime import stage
+from clover_offload.runtime import stage_patch
 from test_bench import fake_runner
 
 

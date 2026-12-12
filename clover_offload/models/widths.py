@@ -5,9 +5,9 @@ from collections import Counter, defaultdict
 import json
 from pathlib import Path
 
-from offload import Config
-from replay import passes, update
-from report import results
+from clover_offload.models.offload import Config
+from clover_offload.replay.replay import passes, update
+from clover_offload.studies.report import results
 
 
 def profile(events, lengths, width, capacity, cfg):

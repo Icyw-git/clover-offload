@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from allocation import demand_loads
-import verify_io
+from clover_offload.models.allocation import demand_loads
+from clover_offload.replay import verify_io
 
 
 class VerificationReplay(unittest.TestCase):

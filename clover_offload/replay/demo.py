@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import random
 
-from replay import replay
+from clover_offload.replay.replay import replay
 
 
 def route(rng, layer, topic, phase, positions):

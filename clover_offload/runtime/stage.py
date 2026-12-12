@@ -3,17 +3,19 @@
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 
-import allocation
-import bench
-import chunk_study
-import draft_study
-import report
-import stage_patch
-import width_study
+from clover_offload.models import allocation
+from clover_offload.runtime import bench
+from clover_offload.studies import chunk_study
+from clover_offload.studies import draft_study
+from clover_offload.studies import report
+from clover_offload.runtime import stage_patch
+from clover_offload.studies import width_study
 
 
 PREFETCH_GROUPS = ("prefetch", "first-tile")
@@ -26,6 +28,15 @@ def read(path):
 
 def write(path, obj):
     path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
+
+
+def _runner_binary(root):
+    plain = root / "build/bin/llama-speculative-self"
+    if os.name == "nt":
+        exe = plain.with_suffix(".exe")
+        if exe.exists() or not plain.exists():
+            return exe
+    return plain
 
 
 def build(args):
@@ -47,7 +58,7 @@ def build(args):
     if not args.plan:
         stage_patch.audit(root, args.cpu_control)
         stage_patch.install(root, args.cpu_control)
-    call(
+    cmake_args = [
         "cmake",
         "-S",
         root,
@@ -59,7 +70,13 @@ def build(args):
         "-DBUILD_SHARED_LIBS=OFF",
         "-DGGML_BACKEND_DL=OFF",
         "-DGGML_CPU_REPACK=OFF",
-    )
+    ]
+    if os.name == "nt":
+        if not os.environ.get("CMAKE_GENERATOR") and shutil.which("ninja"):
+            cmake_args[1:1] = ["-G", "Ninja"]
+        if args.cpu_control and shutil.which("g++"):
+            cmake_args.append("-DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0A00")
+    call(*cmake_args)
     call(
         "cmake",
         "--build",
@@ -69,7 +86,7 @@ def build(args):
         "--target",
         "llama-speculative-self",
     )
-    binary = root / "build/bin/llama-speculative-self"
+    binary = _runner_binary(root)
     call(binary, "--clover-control-check")
     if not args.cpu_control:
         call(binary, "--clover-check")
@@ -227,7 +244,7 @@ def launch(args):
         layers = [args.layer]
     if args.repeats < 1 or args.warmup < 0 or args.calibration < 1:
         raise ValueError("Invalid repetition, warmup or calibration count")
-    args.runner = (args.checkout / "build/bin/llama-speculative-self").resolve(strict=True)
+    args.runner = _runner_binary(args.checkout).resolve(strict=True)
     args.trace = False
     args.rollback = 0
     args.requests = args.routes / "requests.json"

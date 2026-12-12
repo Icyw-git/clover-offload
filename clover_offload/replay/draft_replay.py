@@ -8,10 +8,10 @@ from pathlib import Path
 import random
 import tempfile
 
-import allocation
-import demo
-from report import write_csv
-from reuse import read_trace
+from clover_offload.models import allocation
+from clover_offload.replay import demo
+from clover_offload.studies.report import write_csv
+from clover_offload.replay.reuse import read_trace
 
 
 def select(ids, k, resident=None):

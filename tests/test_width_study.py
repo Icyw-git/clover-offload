@@ -1,5 +1,5 @@
 import unittest
-from width_study import Audit, fit, summary, verified_rounds
+from clover_offload.studies.width_study import Audit, fit, summary, verified_rounds
 
 
 def candidate(width, core, access):

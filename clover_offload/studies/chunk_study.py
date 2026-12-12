@@ -2,7 +2,7 @@
 
 from collections import Counter
 
-from width_study import TransferRates
+from clover_offload.studies.width_study import TransferRates
 
 
 def best_fixed(samples):

@@ -5,6 +5,8 @@ import argparse
 import re
 import shutil
 
+from clover_offload.paths import NATIVE_DIR
+
 
 def instrument(source):
     edits = [
@@ -73,8 +75,7 @@ def main():
     args = parser.parse_args()
     base = args.checkout / "examples" / "speculative-self"
     cpp = base / "speculative-self.cpp"
-    local = Path(__file__).parent
-    src = local / "native/width_policy.h" if args.adaptive else local / "route_trace.h"
+    src = NATIVE_DIR / ("width_policy.h" if args.adaptive else "route_trace.h")
     header = base / src.name
     source = cpp.read_text(encoding="utf-8")
     if (

@@ -5,9 +5,9 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-from offload import DraftPredictor
-import replay
-import report
+from clover_offload.models.offload import DraftPredictor
+from clover_offload.replay import replay
+from clover_offload.studies import report
 
 
 def selected_layers(values):

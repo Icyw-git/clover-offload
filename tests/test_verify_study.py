@@ -12,9 +12,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import bench
-import report
-import verify_study
+from clover_offload.runtime import bench
+from clover_offload.studies import report
+from clover_offload.studies import verify_study
 from test_bench import fake_runner
 
 

@@ -5,10 +5,10 @@ from pathlib import Path
 import random
 import tempfile
 
-from demo import route
-from io_replay import fixture, replay
-from report import verification_work, write_csv
-from verify_study import arms
+from clover_offload.replay.demo import route
+from clover_offload.replay.io_replay import fixture, replay
+from clover_offload.studies.report import verification_work, write_csv
+from clover_offload.studies.verify_study import arms
 
 
 LAYERS = (0, 12)

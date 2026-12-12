@@ -1,7 +1,7 @@
 import unittest
 
-from offload import Config, DraftPredictor, Timeline, metrics
-from replay import simulate
+from clover_offload.models.offload import Config, DraftPredictor, Timeline, metrics
+from clover_offload.replay.replay import simulate
 
 
 def model(**kwargs):

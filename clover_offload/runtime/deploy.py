@@ -7,9 +7,10 @@ import shlex
 import subprocess
 import sys
 
-import report
+from clover_offload.paths import REPO_ROOT
+from clover_offload.studies import report
 
-BASE = Path(__file__).resolve().parent
+BASE = REPO_ROOT
 MODEL = "Clover-35B-A3B-Preview-Q4_0.gguf"
 REPO = "https://github.com/DiffuSpace/dllm.cpp.git"
 
@@ -107,7 +108,13 @@ def launch(args):
                 call("git", "clone", source if name == targets[0] else build / targets[0], path)
                 if name == targets[0] and args.revision:
                     call("git", "-C", path, "checkout", "--detach", args.revision)
-                call(python, "instrument.py", path, *(["--adaptive"] if name == "adaptive" else []))
+                call(
+                    python,
+                    "-m",
+                    "clover_offload.runtime.instrument",
+                    path,
+                    *(["--adaptive"] if name == "adaptive" else []),
+                )
             if not plan:
                 example = path / "examples/speculative-self/speculative-self.cpp"
                 header = "width_policy.h" if name == "adaptive" else "route_trace.h"
@@ -171,7 +178,8 @@ def launch(args):
     if not args.requests:
         call(
             python,
-            "bench.py",
+            "-m",
+            "clover_offload.runtime.bench",
             "prepare",
             "--tokenizer",
             args.tokenizer,
@@ -191,7 +199,7 @@ def launch(args):
         heldout(inputs, test, args.calibration)
     traces, profiles = out / "routes", out / "profiles"
     common = ["--model", model, "--threads", args.threads, "--ctx", args.ctx, "--widths", *widths]
-    prefix = [python, "bench.py", "run", *common]
+    prefix = [python, "-m", "clover_offload.runtime.bench", "run", *common]
     call(
         *prefix,
         "--runner",
@@ -221,11 +229,22 @@ def launch(args):
         "--calibration",
         args.calibration,
     ]
-    call(python, "widths.py", traces, *costs, "--out", profiles, "--capacity", args.capacity)
+    call(
+        python,
+        "-m",
+        "clover_offload.models.widths",
+        traces,
+        *costs,
+        "--out",
+        profiles,
+        "--capacity",
+        args.capacity,
+    )
     call(build / "runtime_test", profiles / "gpu.tsv")
     call(
         python,
-        "replay.py",
+        "-m",
+        "clover_offload.replay.replay",
         traces,
         *costs,
         "--warm-start",
@@ -248,7 +267,7 @@ def launch(args):
     if not plan:
         verify_heldout(traces, out / "timing", args.calibration)
     if not args.no_plots:
-        call(python, "charts.py", traces)
+        call(python, "-m", "clover_offload.replay.charts", traces)
 
 
 def main():

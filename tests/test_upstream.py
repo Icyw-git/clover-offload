@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-import stage_patch
+from clover_offload.runtime import stage_patch
 
 
 FIXTURES = Path(__file__).parent / "fixtures"

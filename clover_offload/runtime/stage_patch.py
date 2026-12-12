@@ -7,7 +7,8 @@ import shutil
 import subprocess
 from textwrap import indent
 
-import instrument
+from clover_offload.paths import NATIVE_DIR
+from clover_offload.runtime import instrument
 
 RUNNER = "examples/speculative-self/speculative-self.cpp"
 CMAKE = "examples/speculative-self/CMakeLists.txt"
@@ -16,7 +17,7 @@ STEP = "common/speculative-self.cpp"
 HEADER = "common/speculative-self.h"
 KV_HEADER = "src/llama-kv-cache.h"
 KV_SOURCE = "src/llama-kv-cache.cpp"
-NATIVE = Path(__file__).parent / "native"
+NATIVE = NATIVE_DIR
 
 
 API = """struct ggml_tensor;

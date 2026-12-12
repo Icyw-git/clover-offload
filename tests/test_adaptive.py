@@ -9,11 +9,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import bench
-import deploy
-import instrument
-import widths
-from offload import Config
+from clover_offload.runtime import bench
+from clover_offload.runtime import deploy
+from clover_offload.runtime import instrument
+from clover_offload.models import widths
+from clover_offload.models.offload import Config
 from test_bench import fake_runner
 
 
@@ -76,7 +76,7 @@ class Adaptive(unittest.TestCase):
             deploy.main()
         self.assertIn("--cpu-trace-only", plan.getvalue())
         self.assertNotIn("--adaptive", plan.getvalue())
-        self.assertNotIn("widths.py", plan.getvalue())
+        self.assertNotIn("clover_offload.models.widths", plan.getvalue())
 
     def test_profile_to_heldout_report(self):
         traces = self.base / "routes"
