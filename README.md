@@ -1,5 +1,46 @@
 # Clover 单卡推理实验
 
+## v8 让 dllm.cpp 的解码阶段直接驱动专家预取
+
+### 先选一条路径
+
+两份补丁基于 [DiffuSpace/dllm.cpp 的固定提交](https://github.com/DiffuSpace/dllm.cpp/tree/1a9fed72beb18d69b01f11d8ad5db5c7aa99733f)。每个工作区只选一份。stage.py build 已包含应用补丁的步骤。完整的上游仓库、模型和 CUDA 均需另备。
+
+| 文件 | 适用环境 | 改动 |
+|---|---|---|
+| patches/dllm-control.patch | CPU 可用 | 在上游 common_self_spec_step 和单序列示例中接入块状态，保留原五参数入口，增加可独立执行的状态检查 |
+| patches/dllm-stage.patch | Linux 单 NVIDIA GPU | 包含前一份的全部功能，另接入 GGML CPU 分发、CUDA 专家缓存、文件搬运和动态宽度 |
+
+### 核心语义和边界
+
+参考 [Diffulex 的状态定义](https://github.com/SJTU-DENG-Lab/Diffulex/blob/37b1f7f818df3df24e72a278f2f21b687174d3e6/diffulex/engine/status.py) 和 [DllmBlock](https://github.com/SJTU-DENG-Lab/Diffulex/blob/37b1f7f818df3df24e72a278f2f21b687174d3e6/diffulex/engine/dllm_block.py) 的 ACTIVE → TO_CACHE → IN_CACHE。native/block_state.h 仅实现单序列、单活动块的生命周期。DUMMY 占位、并发多块、置信度阈值和请求调度留在后续研究。师兄提到的 DeepInfer 暂按 [deepseek-ai/DeepInfer 的变长 MTP 调度](https://github.com/deepseek-ai/DeepInfer/blob/8b16149741a4935e1dec8cea27853f273b374c5b/deepinfer/model_executor/layers/tilelang_ops/schedule_mtp_varlen.py) 理解。其跨序列分配预算的逻辑没有移入单序列实验。
+
+1. 预填充结束后用实际 pos 初始化控制器。进入 Draft 才允许向缓存提交专家权重预取。移除了按每层第一次调用推断 Draft 的逻辑。
+2. 上游丢弃草稿产生的临时状态，恢复相同前缀后进入 Verify。上游仍负责 logits、采样与接受判定。
+3. 接受 n 个提议时，保留旧 pending 加上 n 个提议。全接受走 Keep，部分接受走 Trim 或 Replay。只有成功处理完后缀才推进 committed_prefix。新 pending 留给下一轮。剩余上下文不够一个块时，AR 每步推进 1。
+4. 例如初始 pos 为 100，宽度 8，接受 2 个提议，成功提交后位置是 103。committed_prefix 是根据解码事件维护的逻辑边界，未读回检查 KV 张量内容。输出上限可以截断已提交块的可见 token。
+5. 带搬运的每层结果新增 phases，分别统计 draft、verify、replay、ar 四类投影调用。stage.py 检查各阶段调用次数与提交位置，旧版日志沿用总次数检查。Trim 不重新调用投影。这里预取的对象是专家权重，KV 预取和完整的 MultiBD 尚未实现。
+
+### 无模型复现
+
+Python 3.11+ 和 Git 可运行离线测试。tests/fixtures/dllm-src.zip 仅包含本次改动涉及的五份原文件和上游许可证。tests/fixtures/upstream.json 记录原提交和 Git blob 哈希。测试验证哈希、检查关键动作顺序、重新生成两份补丁、对比发布文件、执行 git apply 并逐文件比对结果。更新代码后应在固定提交上用 --prepare-only 同步更新 patches 目录。相关许可证见 licenses。
+
+```bash
+python -B -m unittest discover -s tests
+python -B stage.py build --cpu-control --checkout build-clover/control --plan
+```
+
+有完整上游源码时，在 Linux 上从本项目目录执行下列命令。将 UPSTREAM 指向已检出上述提交的仓库。构建使用单独的新目录，CPU 路径关闭 GGML_CUDA。构建完成自动执行 --clover-control-check。此入口在加载模型前退出，既检查正常路径，也检查错误顺序、重复提交和越界接受。它不执行模型前向。
+
+```bash
+UPSTREAM=/path/to/dllm.cpp
+git -C "$UPSTREAM" rev-parse HEAD
+git -C "$UPSTREAM" apply --check "$PWD/patches/dllm-control.patch"
+python stage.py build --source "$UPSTREAM" --cpu-control --checkout build-clover/control
+```
+
+本次在 Windows 上完成了哈希校验、实际应用补丁、Python 测试及 Clang C++17 静态检查。native/block_check.h 的编译期断言覆盖宽度 2 至 32、每种接受长度和两种回滚设置，共 1,054 种组合，另含 AR 收尾。静态检查使用该提交的相关上游头文件、本机 nlohmann/json 和 CUDA 声明替身。MinGW 因系统 DLL 重定位失败，且本机缺少 CMake 和 GPU，未完成上游原生链接、运行时异常测试、Clover 推理或性能测量。
+
 ## v7 在 dllm.cpp 的同一条推理路径上比较块宽
 
 ### 平台复用范围

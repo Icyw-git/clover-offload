@@ -1,3 +1,4 @@
+#include "block_check.h"
 #include "expert_cache.h"
 #include "file_cache.h"
 #include <sstream>
@@ -189,6 +190,7 @@ static void width_test() {
 }
 
 int main(int argc, char **argv) {
+    check_block_control();
     cache_test();
     projection_test();
     pending_test();

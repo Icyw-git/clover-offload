@@ -33,14 +33,14 @@ def build(args):
     if not args.plan and root.exists():
         raise FileExistsError("Choose a fresh --checkout to protect local edits")
     if args.prepare_only:
-        print("Exporting changed files and dllm-stage.patch from", args.source, "to", root)
+        print("Exporting changed files and patch from", args.source, "to", root)
         if not args.plan:
-            stage_patch.preview(args.source.resolve(), root)
+            stage_patch.preview(args.source.resolve(), root, args.cpu_control)
         return
     call("git", "clone", "--no-hardlinks", args.source.resolve(), root)
     if not args.plan:
-        stage_patch.audit(root)
-        stage_patch.install(root)
+        stage_patch.audit(root, args.cpu_control)
+        stage_patch.install(root, args.cpu_control)
     call(
         "cmake",
         "-S",
@@ -48,7 +48,7 @@ def build(args):
         "-B",
         root / "build",
         "-DCMAKE_BUILD_TYPE=Release",
-        "-DGGML_CUDA=ON",
+        "-DGGML_CUDA=OFF" if args.cpu_control else "-DGGML_CUDA=ON",
         "-DLLAMA_BUILD_UI=OFF",
         "-DBUILD_SHARED_LIBS=OFF",
         "-DGGML_BACKEND_DL=OFF",
@@ -63,7 +63,10 @@ def build(args):
         "--target",
         "llama-speculative-self",
     )
-    call(root / "build/bin/llama-speculative-self", "--clover-check")
+    binary = root / "build/bin/llama-speculative-self"
+    call(binary, "--clover-control-check")
+    if not args.cpu_control:
+        call(binary, "--clover-check")
 
 
 def calibrate(root, width, layer, count):
@@ -267,15 +270,30 @@ def validate(record, name, slots, data):
             raise ValueError("Unexpected staging in CPU baseline")
         return {}
     lengths = record["accepted_lengths"]
-    if name == "ar":
-        expected = len(record["tokens"]) - 1
-    else:
-        widths = (
-            [s["width"] for s in record.get("stage_rounds") or []]
-            if name == "adaptive"
-            else [record["width"]] * len(lengths)
-        )
-        expected = 2 * len(lengths) + sum(n + 1 < w for n, w in zip(lengths, widths, strict=True))
+    widths = (
+        [s["width"] for s in record.get("stage_rounds") or []]
+        if name == "adaptive"
+        else [record["width"]] * len(lengths)
+    )
+    if any(not 0 <= n < w for n, w in zip(lengths, widths, strict=True)):
+        raise ValueError("Invalid accepted prefix")
+    partial = sum(n + 1 < w for n, w in zip(lengths, widths))
+    # A final speculative step may commit more inputs than the output limit allows.
+    # A short context tail instead falls back to individual AR steps.
+    committed = sum(lengths) + len(lengths)
+    ar = max(0, len(record["tokens"]) - 1 - committed)
+    phases = dict(
+        draft=len(lengths),
+        verify=len(lengths),
+        replay=0 if record.get("rollback") else partial,
+        ar=ar,
+    )
+    expected = sum(phases.values())
+    if "committed_prefix" in record:
+        if record["committed_prefix"] != record["prompt_tokens"] + committed + ar:
+            raise ValueError("Inconsistent committed KV prefix")
+        if expected and data and data.get("phases") != phases:
+            raise ValueError(f"{name}: decode phase mismatch, expected {phases}")
     if not expected and data is None:
         return {}
     if not data or data["calls"] != expected or data["tiles"] < expected:
@@ -495,6 +513,11 @@ def main():
     b.add_argument("--checkout", type=Path, default=Path("build-clover/stage"))
     b.add_argument("--jobs", type=int, default=8)
     b.add_argument("--plan", action="store_true")
+    b.add_argument(
+        "--cpu-control",
+        action="store_true",
+        help="Only patch the block lifecycle and build with GGML_CUDA=OFF",
+    )
     b.add_argument(
         "--prepare-only",
         action="store_true",

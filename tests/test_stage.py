@@ -22,8 +22,14 @@ def runner(command, env, **kwargs):
         path = Path(env["SPEC_SELF_RESULTS"])
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         for d in rows:
+            d["committed_prefix"] = d["prompt_tokens"] + 2
             issued = int(cfg["budget"] > 0)
             stat = dict(
+                phases=(
+                    dict(draft=1, verify=1, replay=1, ar=0)
+                    if d["width"]
+                    else dict(draft=0, verify=0, replay=0, ar=2)
+                ),
                 calls=3 if d["width"] else 2,
                 tiles=3 if d["width"] else 2,
                 distinct=24,
@@ -346,6 +352,58 @@ class Stage(unittest.TestCase):
         self.assertEqual([r["dataset_index"] for r in heldout], [2, 3])
 
 
+class Phases(unittest.TestCase):
+    def setUp(self):
+        self.record = dict(
+            prompt_tokens=10, accepted_lengths=[1], width=4, tokens=[1, 2, 3], committed_prefix=12
+        )
+        self.data = dict(
+            calls=3,
+            tiles=3,
+            phases=dict(draft=1, verify=1, replay=1, ar=0),
+            issued=0,
+            prefetch_ready=0,
+            prefetch_pending=0,
+            prefetch_unused=0,
+            demand=8,
+            weight_bytes=800,
+            bytes_per_expert=100,
+            weight_cache_bytes=800,
+        )
+
+    def validate(self):
+        return stage.validate(self.record, "demand", 8, self.data)
+
+    def test_same_total_wrong_phase(self):
+        self.data["phases"].update(draft=2, verify=0)
+        with self.assertRaisesRegex(ValueError, "phase mismatch"):
+            self.validate()
+
+    def test_trim_then_ar_tail(self):
+        self.record.update(rollback=True, tokens=[1, 2, 3, 4], committed_prefix=13)
+        self.data["phases"].update(ar=1, replay=0)
+        self.validate()
+
+    def test_full_acceptance_at_output_limit(self):
+        self.record.update(accepted_lengths=[3], committed_prefix=14)
+        self.data.update(calls=2, tiles=2)
+        self.data["phases"]["replay"] = 0
+        self.validate()
+        self.record["committed_prefix"] = 12
+        with self.assertRaisesRegex(ValueError, "KV prefix"):
+            self.validate()
+
+    def test_invalid_accept_count(self):
+        self.record["accepted_lengths"] = [4]
+        with self.assertRaisesRegex(ValueError, "accepted prefix"):
+            self.validate()
+
+    def test_v7_log(self):
+        self.record.pop("committed_prefix")
+        self.data.pop("phases")
+        self.validate()
+
+
 class Patch(unittest.TestCase):
     def test_dispatch(self):
         call = "    ggml_compute_forward_mul_mat_id(params, tensor);"
@@ -361,7 +419,9 @@ class Patch(unittest.TestCase):
 params.warmup                    = false;
 std::ofstream results;
 llama_memory_clear(llama_get_memory(ctx), true);
+bool done = emit(pending);
 if (common_self_decode(ctx, { pending }, pos)) {}
+done = emit(pending);
 const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties);
 drafted += width - 1;
 { "accepted_lengths",    accepted_lengths },

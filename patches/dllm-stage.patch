@@ -1,0 +1,1452 @@
+--- /dev/null
++++ b/common/block_state.h
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include <stdexcept>
++
++namespace clover {
++
++// Diffulex block lifecycle, specialized to one speculative block in sequence 0.
++// The prefix counts KV inputs. The verifier's new pending token is not in KV.
++enum class BlockStatus { Active, ToCache, InCache };
++enum class Phase { Idle, Draft, Verify, Replay, Trim, Keep, AR };
++
++class BlockState {
++    int prefix_;
++    int width_ = 0;
++    int keep_ = 0;
++    Phase phase_ = Phase::Idle;
++
++    constexpr void start(int pos, int width, Phase phase) {
++        if (phase_ != Phase::Idle || prefix_ != pos)
++            throw std::logic_error("block must start at the committed prefix");
++        width_ = width;
++        phase_ = phase;
++    }
++
++public:
++    explicit constexpr BlockState(int prefix) : prefix_(prefix) {}
++
++    constexpr Phase phase() const { return phase_; }
++    constexpr int prefix() const { return prefix_; }
++    constexpr BlockStatus status() const {
++        if (phase_ == Phase::Idle) return BlockStatus::InCache;
++        if (phase_ == Phase::Draft || phase_ == Phase::Verify) return BlockStatus::Active;
++        return BlockStatus::ToCache;
++    }
++
++    constexpr void draft(int pos, int width) {
++        if (width < 2) throw std::logic_error("draft needs at least one proposal");
++        start(pos, width, Phase::Draft);
++    }
++
++    constexpr void verify() {
++        if (phase_ != Phase::Draft) throw std::logic_error("verification requires a draft");
++        phase_ = Phase::Verify;
++    }
++
++    constexpr void accept(int n, bool rollback) {
++        if (phase_ != Phase::Verify || n < 0 || n >= width_)
++            throw std::logic_error("invalid accepted prefix");
++        keep_ = 1 + n;
++        phase_ = keep_ == width_ ? Phase::Keep : (rollback ? Phase::Trim : Phase::Replay);
++    }
++
++    constexpr void ar(int pos) {
++        start(pos, 1, Phase::AR);
++        keep_ = 1;
++    }
++
++    // Called only after the upstream trim, replay, or single-token decode succeeds.
++    constexpr void commit() {
++        if (status() != BlockStatus::ToCache) throw std::logic_error("no verified prefix");
++        prefix_ += keep_;
++        phase_ = Phase::Idle;
++    }
++};
++
++} // namespace clover
+--- a/common/speculative-self.cpp
++++ b/common/speculative-self.cpp
+@@ -1,3 +1,4 @@
++#include "block_state.h"
+ #include "speculative-self.h"
+ #include "speculative-penalty.h"
+ #include "common.h"
+@@ -115,10 +116,17 @@
+ 
+ self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
+                                      const common_self_penalty * penalties) {
++    clover::BlockState control(pos);
++    return common_self_spec_step(ctx, pos, pending, opt, penalties, control);
++}
++
++self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
++                                     const common_self_penalty * penalties, clover::BlockState & control) {
+     self_spec_round result;
+     const auto * vocab = llama_model_get_vocab(llama_get_model(ctx));
+     const int nv = llama_vocab_n_tokens(vocab);
+     const int width = opt.width;
++    control.draft(pos, width);
+     ggml_logits_selection selected{};
+     const bool penalized = penalties && penalties->active(width);
+     auto * selection = !opt.exact && width == 16 ? &selected : nullptr;
+@@ -163,6 +171,7 @@
+         restore(ctx, state, pos);
+     }
+     result.draft_s = seconds(t);
++    control.verify();
+     t = Clock::now();
+     llama_set_n_expert_used(ctx, opt.verify_experts);
+     const bool device_selected = self_decode(ctx, block, pos, true, selection, block.data(), backend_penalties, &entries);
+@@ -181,6 +190,7 @@
+         pending = best(logits(n, false), nv);
+     }
+     result.verify_s = seconds(t);
++    control.accept(n, opt.rollback);
+     t = Clock::now();
+     // Keep block[0] and the n accepted proposals. Verification evaluated the whole block,
+     // so trim the suffix or restore the saved prefix and replay those n + 1 inputs.
+@@ -195,6 +205,7 @@
+         }
+     }
+     result.commit_s = seconds(t);
++    control.commit();
+     result.tokens.assign(block.begin() + 1, block.begin() + n + 1);
+     result.tokens.push_back(pending);
+     return result;
+--- a/common/speculative-self.h
++++ b/common/speculative-self.h
+@@ -26,3 +26,7 @@
+ // Sequence zero holds [0, pos). The pending token was emitted by the preceding round.
+ self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
+                                      const common_self_penalty * penalties = nullptr);
++
++namespace clover { class BlockState; }
++self_spec_round common_self_spec_step(llama_context * ctx, int pos, llama_token pending, const common_params_spec_self & opt,
++                                     const common_self_penalty * penalties, clover::BlockState & control);
+--- /dev/null
++++ b/examples/speculative-self/block_check.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include "block_state.h"
++#include <initializer_list>
++
++namespace clover {
++
++constexpr bool block_test() {
++    BlockState state(11);
++    int pos = 11;
++    for (int width = 2; width <= 32; ++width) {
++        for (int n = 0; n < width; ++n) {
++            for (bool rollback : {false, true}) {
++                state.draft(pos, width);
++                if (state.phase() != Phase::Draft || state.status() != BlockStatus::Active) return false;
++                state.verify();
++                if (state.phase() != Phase::Verify || state.prefix() != pos) return false;
++                state.accept(n, rollback);
++                const auto expected = n == width - 1 ? Phase::Keep : (rollback ? Phase::Trim : Phase::Replay);
++                if (state.phase() != expected || state.status() != BlockStatus::ToCache ||
++                    state.prefix() != pos) return false;
++                state.commit();
++                pos += n + 1;
++                if (state.status() != BlockStatus::InCache || state.prefix() != pos) return false;
++            }
++        }
++    }
++    state.ar(pos);
++    if (state.phase() != Phase::AR) return false;
++    state.commit();
++    return state.prefix() == pos + 1;
++}
++static_assert(block_test(), "speculative prefix and block lifecycle");
++
++inline void check_block_control() {
++    BlockState state(5);
++    auto rejected = [](auto op) {
++        try { op(); } catch (const std::logic_error &) { return; }
++        throw std::runtime_error("invalid block transition accepted");
++    };
++    rejected([&] { state.draft(6, 4); });
++    state.draft(5, 4);
++    rejected([&] { state.commit(); });
++    state.verify();
++    rejected([&] { state.accept(4, false); });
++    state.accept(0, false);
++    rejected([&] { state.draft(6, 4); });
++    state.commit();
++    rejected([&] { state.commit(); });
++    if (!block_test()) throw std::runtime_error("committed prefix mismatch");
++}
++
++} // namespace clover
+--- a/examples/speculative-self/CMakeLists.txt
++++ b/examples/speculative-self/CMakeLists.txt
+@@ -4,3 +4,7 @@
+ target_include_directories(${TARGET} PRIVATE ../../vendor)
+ target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+ target_compile_features(${TARGET} PRIVATE cxx_std_17)
++
++find_package(CUDAToolkit REQUIRED)
++find_package(Threads REQUIRED)
++set_property(TARGET llama-speculative-self APPEND PROPERTY LINK_LIBRARIES CUDA::cudart Threads::Threads)
+--- /dev/null
++++ b/examples/speculative-self/expert_cache.h
+@@ -0,0 +1,209 @@
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <deque>
++#include <functional>
++#include <future>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace clover {
++
++struct Expert {
++    int layer;
++    int id;
++    bool operator==(Expert other) const { return layer == other.layer && id == other.id; }
++};
++
++// One copy engine. The calling scheduler owns the cache. Only the worker invokes load().
++// load(key, slot) must return after the slot is readable, and may throw.
++class CopyQueue {
++    using Job = std::packaged_task<void()>;
++    std::deque<Job> jobs;
++    std::mutex mutex;
++    std::condition_variable wake;
++    bool stopping = false;
++    std::thread worker;
++
++    void consume() {
++        for (;;) {
++            std::unique_lock<std::mutex> lock(mutex);
++            wake.wait(lock, [this] { return stopping || !jobs.empty(); });
++            if (jobs.empty()) return;
++            Job job = std::move(jobs.front());
++            jobs.pop_front();
++            lock.unlock();
++            job(); // Exceptions propagate through the associated future.
++        }
++    }
++
++public:
++    CopyQueue() : worker([this] { consume(); }) {}
++    ~CopyQueue() {
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            stopping = true;
++        }
++        wake.notify_one();
++        worker.join();
++    }
++
++    std::shared_future<void> submit(std::function<void()> copy) {
++        Job job(std::move(copy));
++        auto ready = job.get_future().share();
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            jobs.push_back(std::move(job));
++        }
++        wake.notify_one();
++        return ready;
++    }
++};
++
++struct Slot {
++    Expert key;
++    std::size_t index;
++    std::shared_future<void> ready;
++    bool complete() const {
++        return ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
++    }
++    std::size_t wait() const {
++        ready.get();
++        return index;
++    }
++};
++
++// Keep a lease until the last kernel using this slot has completed.
++using Lease = std::shared_ptr<const Slot>;
++
++struct Copy {
++    Expert key;
++    std::size_t slot;
++};
++using Copies = std::vector<Copy>;
++
++class ExpertCache {
++public:
++    using Loader = std::function<void(Expert, std::size_t)>;
++
++    using BatchLoader = std::function<void(const Copies &)>;
++
++    ExpertCache(std::size_t capacity, Loader loader,
++                std::shared_ptr<CopyQueue> worker = std::make_shared<CopyQueue>())
++        : ExpertCache(capacity, [fn = std::move(loader)](const Copies &copies) {
++              for (const auto &item : copies) fn(item.key, item.slot);
++          }, std::move(worker)) {}
++
++    ExpertCache(std::size_t capacity, BatchLoader loader,
++                std::shared_ptr<CopyQueue> worker = std::make_shared<CopyQueue>())
++        : limit(capacity), load(std::move(loader)), speculative(capacity), queue(std::move(worker)) {
++        if (!capacity) throw std::invalid_argument("cache requires at least one slot");
++        slots.reserve(capacity);
++    }
++
++    ExpertCache(const ExpertCache &) = delete;
++    ExpertCache &operator=(const ExpertCache &) = delete;
++    ~ExpertCache() {
++        // The copy lane may outlive this layer. Jobs capture this cache.
++        for (const auto &slot : slots) slot->ready.wait();
++    }
++
++    std::size_t capacity() const { return limit; }
++
++    Lease resident(Expert key) const {
++        for (const auto &slot : slots)
++            if (slot->key == key) return slot;
++        return {};
++    }
++
++    // Only the scheduler touches this bit. Count the first demand per issued copy.
++    bool claim_prefetch(const Lease &slot) {
++        return std::exchange(speculative[slot->index], false);
++    }
++
++    void drain() const {
++        for (const auto &slot : slots) slot->wait();
++    }
++
++    // Only called between requests after all projection leases have been released.
++    void reset() {
++        drain();
++        slots.clear();
++    }
++
++    // Empty means all slots are leased or in flight. Callers can skip speculative work
++    // or fall back to their normal demand path. Pending copies are never duplicated.
++    Lease acquire(Expert key) {
++        auto found = std::find_if(slots.begin(), slots.end(),
++                                  [key](const Lease &s) { return s->key == key; });
++        if (found != slots.end()) {
++            std::rotate(found, found + 1, slots.end());
++            return slots.back();
++        }
++        if (!fill({key}, false)) return {};
++        return slots.back();
++    }
++
++    // Call after pinning all hits. The absent keys must be unique.
++    void demand(const std::vector<Expert> &missing) {
++        if (missing.empty()) return;
++        const auto available = limit - slots.size() + std::count_if(
++            slots.begin(), slots.end(), [](const Lease &s) {
++                return s.use_count() == 1 && s->complete();
++            });
++        if (available < missing.size()) drain();
++        if (fill(missing, false) != missing.size())
++            throw std::logic_error("batch exceeds available cache slots");
++    }
++
++    std::size_t prefetch(const std::vector<Expert> &ranked, std::size_t budget) {
++        std::vector<Expert> selected;
++        for (auto key : ranked) {
++            if (selected.size() == budget) break;
++            if (!resident(key) && std::find(selected.begin(), selected.end(), key) == selected.end())
++                selected.push_back(key);
++        }
++        return fill(selected, true);
++    }
++
++private:
++    // One queue job and one fence per batch. Never overwrite a leased or unfinished slot.
++    std::size_t fill(const std::vector<Expert> &keys, bool prediction) {
++        if (keys.empty()) return 0;
++        Copies copies;
++        copies.reserve(keys.size());
++        for (auto key : keys) {
++            if (slots.size() + copies.size() >= limit) {
++                auto victim = std::find_if(slots.begin(), slots.end(), [](const Lease &s) {
++                    return s.use_count() == 1 && s->complete();
++                });
++                if (victim == slots.end()) break;
++                copies.push_back({key, (*victim)->wait()});
++                slots.erase(victim);
++            } else {
++                copies.push_back({key, slots.size() + copies.size()});
++            }
++        }
++        if (copies.empty()) return 0;
++        auto ready = queue->submit([this, copies] { load(copies); });
++        for (const auto &copy : copies) {
++            speculative[copy.slot] = prediction;
++            slots.push_back(std::make_shared<Slot>(Slot{copy.key, copy.slot, ready}));
++        }
++        return copies.size();
++    }
++
++    std::size_t limit;
++    BatchLoader load;
++    std::vector<unsigned char> speculative;
++    std::vector<Lease> slots; // LRU at front. Small, fixed-size per-layer working sets.
++    std::shared_ptr<CopyQueue> queue;
++};
++} // namespace clover
+--- /dev/null
++++ b/examples/speculative-self/file_cache.h
+@@ -0,0 +1,106 @@
++#pragma once
++
++#include "expert_cache.h"
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <list>
++#include <map>
++#include <string>
++
++namespace clover {
++
++struct FileStats {
++    std::size_t dram_hits = 0, file_experts = 0, file_reads = 0, file_bytes = 0;
++    double read_us = 0;
++};
++
++// The shared copy worker owns the cursor, LRU and scratch buffer. Reset only after drain.
++class FileCache {
++    using Bytes = std::vector<char>;
++    struct Entry {
++        std::pair<int, int> key;
++        Bytes data;
++    };
++    std::unique_ptr<std::istream> file;
++    std::size_t capacity, max_read, used = 0;
++    std::list<Entry> lru;
++    std::map<std::pair<int, int>, std::list<Entry>::iterator> index;
++    Bytes scratch;
++
++    void retain(Expert key, const char *src, std::size_t bytes) {
++        if (bytes > capacity) return;
++        while (used + bytes > capacity) {
++            const auto &old = lru.front();
++            used -= old.data.size();
++            index.erase(old.key);
++            lru.pop_front();
++        }
++        lru.push_back({{key.layer, key.id}, Bytes(src, src + bytes)});
++        index.emplace(lru.back().key, std::prev(lru.end()));
++        used += bytes;
++    }
++
++public:
++    FileCache(const std::string &path, std::size_t dram, std::size_t read_limit)
++        : FileCache(std::make_unique<std::ifstream>(path, std::ios::binary), dram, read_limit) {}
++
++    FileCache(std::unique_ptr<std::istream> input, std::size_t dram, std::size_t read_limit)
++        : file(std::move(input)), capacity(dram), max_read(read_limit) {
++        if (!*file) throw std::runtime_error("cannot open expert weight file");
++    }
++
++    void reset() {
++        index.clear();
++        lru.clear();
++        used = 0;
++    }
++
++    std::size_t resident_bytes() const { return used; }
++
++    // One layer, one contiguous expert tensor, distinct IDs. Consume each pointer
++    // synchronously before any eviction or scratch reuse.
++    template<class Sink>
++    void fetch(const Copies &copies, std::uint64_t offset, std::size_t bytes,
++               FileStats &stats, Sink sink) {
++        Copies missing;
++        for (const auto &item : copies) {
++            auto hit = index.find({item.key.layer, item.key.id});
++            if (hit == index.end()) {
++                missing.push_back(item);
++            } else {
++                lru.splice(lru.end(), lru, hit->second);
++                sink(item.slot, hit->second->data.data());
++                ++stats.dram_hits;
++            }
++        }
++        std::sort(missing.begin(), missing.end(), [](const Copy &a, const Copy &b) {
++            return a.key.id < b.key.id;
++        });
++        const auto limit = std::max<std::size_t>(1, max_read / bytes);
++        for (std::size_t start = 0; start < missing.size();) {
++            auto end = start + 1;
++            while (end < missing.size() && end - start < limit &&
++                   missing[end].key.id == missing[end-1].key.id + 1) ++end;
++            const auto n = (end - start) * bytes;
++            scratch.resize(n);
++            auto begin = std::chrono::steady_clock::now();
++            file->seekg(static_cast<std::streamoff>(offset + bytes * missing[start].key.id));
++            if (!file->read(scratch.data(), static_cast<std::streamsize>(n)))
++                throw std::runtime_error("incomplete expert weight read");
++            stats.read_us += std::chrono::duration<double, std::micro>(
++                std::chrono::steady_clock::now() - begin).count();
++            ++stats.file_reads;
++            stats.file_bytes += n;
++            stats.file_experts += end - start;
++            for (auto j = start; j < end; ++j) {
++                auto *src = scratch.data() + (j - start) * bytes;
++                sink(missing[j].slot, src);
++                retain(missing[j].key, src, bytes);
++            }
++            start = end;
++        }
++    }
++};
++
++} // namespace clover
+--- /dev/null
++++ b/examples/speculative-self/ggml_stage.h
+@@ -0,0 +1,455 @@
++#pragma once
++
++// Experimental standalone-runner adapter. Selected CPU MoE down projections,
++// one CUDA device. GGML performs the quantized matmul unchanged.
++#include "block_state.h"
++#include "routed_batch.h"
++#include "offload_policy.h"
++#include "file_cache.h"
++#include "ggml.h"
++#include "gguf.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "nlohmann/json.hpp"
++#include <cuda_runtime.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <string>
++
++extern "C" void clover_set_stage(int (*hook)(int, ggml_tensor *));
++
++namespace clover {
++namespace stage {
++
++using Clock = std::chrono::steady_clock;
++using Json = nlohmann::ordered_json;
++
++inline void require(bool ok, const char *message) {
++    if (!ok) throw std::runtime_error(message);
++}
++inline void cuda_check(cudaError_t status) {
++    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
++}
++
++struct Arena {
++    ggml_context *ctx = ggml_init({1024*1024, nullptr, true});
++    ggml_backend_buffer_t buffer = nullptr;
++
++    Arena() { require(ctx != nullptr, "ggml_init failed"); }
++    Arena(const Arena &) = delete;
++    Arena &operator=(const Arena &) = delete;
++    void allocate(ggml_backend_t backend) {
++        buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++        require(buffer != nullptr, "cannot allocate staging buffers");
++    }
++    ~Arena() {
++        if (buffer) ggml_backend_buffer_free(buffer);
++        ggml_free(ctx);
++    }
++};
++
++// Cache the execution graph by tile length. Weights reside in a separate arena.
++struct Graph {
++    Arena storage;
++    ggml_tensor *x, *ids, *y;
++    ggml_cgraph *graph;
++
++    Graph(ggml_backend_t backend, ggml_tensor *weights, int k, int count) {
++        auto *ctx = storage.ctx;
++        x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, weights->ne[0], k, count);
++        ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, count);
++        y = ggml_mul_mat_id(ctx, weights, x, ids);
++        graph = ggml_new_graph_custom(ctx, 16, false);
++        ggml_build_forward_expand(graph, y);
++        storage.allocate(backend);
++        require(ggml_backend_supports_op(backend, y), "CUDA does not support this projection");
++    }
++};
++
++struct Transfer {
++    std::shared_ptr<CopyQueue> queue = std::make_shared<CopyQueue>();
++    std::unique_ptr<FileCache> file;
++    cudaStream_t stream{};
++    void *pinned = nullptr;
++
++    explicit Transfer(size_t bytes) {
++        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
++        auto status = cudaMallocHost(&pinned, bytes);
++        if (status != cudaSuccess) {
++            cudaStreamDestroy(stream);
++            cuda_check(status);
++        }
++    }
++    ~Transfer() {
++        cudaStreamDestroy(stream);
++        cudaFreeHost(pinned);
++    }
++
++    // Called by a single copy worker. The lane owns its pinned staging allocation.
++    void copy(const void *source, void *dest, size_t bytes) {
++        cuda_check(cudaSetDevice(0));
++        std::memcpy(pinned, source, bytes);
++        cuda_check(cudaMemcpyAsync(dest, pinned, bytes, cudaMemcpyHostToDevice, stream));
++        cuda_check(cudaStreamSynchronize(stream));
++    }
++};
++
++struct Stats {
++    size_t calls = 0, tiles = 0, distinct = 0, demand = 0, issued = 0;
++    size_t ready = 0, pending = 0;
++    size_t draft = 0, verify = 0, replay = 0, ar = 0;
++    double wait_us = 0;
++};
++
++class Projection {
++    ggml_backend_t backend;
++    const unsigned char *base;
++    size_t bytes;
++    int layer;
++    Arena storage;
++    ggml_tensor *weights;
++    std::map<int, std::unique_ptr<Graph>> graphs;
++    std::shared_ptr<Transfer> transfer;
++    FileStats io;
++    ExpertCache cache; // drain before destroying io or CUDA storage
++
++public:
++    Stats stats;
++
++    Projection(ggml_backend_t gpu, const ggml_tensor *src, int il, int slots,
++               std::shared_ptr<Transfer> lane = {}, std::uint64_t offset = 0)
++        : backend(gpu), base(static_cast<const unsigned char *>(src->data)),
++          bytes(src->nb[2]), layer(il),
++          weights(ggml_new_tensor_3d(storage.ctx, src->type, src->ne[0], src->ne[1], slots)),
++          transfer(lane ? std::move(lane) : std::make_shared<Transfer>(bytes)),
++          cache(slots, [this, offset](const Copies &copies) {
++              auto send = [&](std::size_t slot, const void *source) {
++                  auto *dst = static_cast<unsigned char *>(weights->data) + slot*bytes;
++                  transfer->copy(source, dst, bytes);
++              };
++              if (transfer->file) {
++                  transfer->file->fetch(copies, offset, bytes, io, send);
++              } else {
++                  for (auto item : copies) send(item.slot, base + item.key.id*bytes);
++              }
++          }, transfer->queue) {
++        require(weights->nb[2] == bytes, "expert storage stride changed");
++        storage.allocate(backend);
++    }
++
++    void reset() {
++        cache.reset();
++        stats = {};
++        io = {};
++    }
++
++    void run(ggml_tensor *dst, const Json *table, int budget) {
++        auto *w = dst->src[0];
++        auto *x = dst->src[1];
++        auto *ids = dst->src[2];
++        constexpr int k = 8;
++        require(w->data == base && w->nb[2] == bytes && w->ne[2] == 256,
++                "expert storage changed within a request");
++        const int tokens = static_cast<int>(ids->ne[1]);
++        require(ids->type == GGML_TYPE_I32 && ids->ne[0] == k && ids->ne[2] == 1 &&
++                ids->ne[3] == 1 && tokens > 0 && tokens <= 32, "unexpected top-k layout");
++        require(x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++                x->ne[0] == w->ne[0] && dst->ne[0] == w->ne[1] &&
++                x->ne[1] == k && dst->ne[1] == k && x->ne[2] == tokens &&
++                dst->ne[2] == tokens && x->ne[3] == 1 && dst->ne[3] == 1 &&
++                ggml_is_contiguous(x) && ggml_is_contiguous(dst), "expected contiguous down projection");
++        std::vector<int32_t> routes(tokens*k);
++        const auto *raw = static_cast<const unsigned char *>(ids->data);
++        for (int t=0; t<tokens; ++t)
++            for (int j=0; j<k; ++j)
++                std::memcpy(&routes[t*k+j], raw + t*ids->nb[1] + j*ids->nb[0], sizeof(int32_t));
++
++        ++stats.calls;
++        for (int start=0; start<tokens;) {
++            auto *first = routes.data() + start*k;
++            const int n = batch_tokens(first, tokens-start, k, 256, static_cast<int>(cache.capacity()));
++            require(n > 0, "one token exceeds cache capacity");
++            auto &g = graphs[n];
++            if (!g) g = std::make_unique<Graph>(backend, weights, k, n);
++            auto begin = Clock::now();
++            RoutedBatch batch(cache, layer, first, n*k);
++            batch.wait();
++            stats.wait_us += std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
++            stats.distinct += batch.distinct;
++            stats.demand += batch.demands;
++            stats.ready += batch.ready;
++            stats.pending += batch.pending;
++            ++stats.tiles;
++            ggml_backend_tensor_set(g->x, static_cast<const unsigned char *>(x->data)+start*x->nb[2],
++                                    0, ggml_nbytes(g->x));
++            ggml_backend_tensor_set(g->ids, batch.remapped.data(), 0, ggml_nbytes(g->ids));
++            if (table && start+n == tokens) {
++                const auto anchor = std::to_string(anchor_expert(routes));
++                const auto &ranking = table->contains(anchor) ? table->at(anchor) : table->at("default");
++                std::vector<Expert> candidates;
++                for (int e : ranking.get<std::vector<int>>()) {
++                    require(e >= 0 && e < 256, "prediction outside expert range");
++                    if (std::find(routes.begin(), routes.end(), e) == routes.end())
++                        candidates.push_back({layer, e});
++                }
++                stats.issued += cache.prefetch(candidates, budget);
++            }
++            require(ggml_backend_graph_compute(backend, g->graph) == GGML_STATUS_SUCCESS,
++                    "CUDA projection failed");
++            ggml_backend_tensor_get(g->y, static_cast<unsigned char *>(dst->data)+start*dst->nb[2],
++                                    0, ggml_nbytes(g->y));
++            start += n; // graph completed, leases can safely be released
++        }
++    }
++
++    // Only sampled after a demand-only step, when every copy fence has completed.
++    void accumulate(Traffic &t) const {
++        t.access += stats.distinct * bytes;
++        t.device += stats.demand * bytes;
++        t.file += io.file_bytes;
++        t.wait_us += stats.wait_us;
++        t.read_us += io.read_us;
++    }
++
++    Json finish() {
++        auto begin = Clock::now();
++        cache.drain();
++        const double drain = std::chrono::duration<double,std::micro>(Clock::now()-begin).count();
++        Json result = {{"calls",stats.calls},{"tiles",stats.tiles},{"distinct",stats.distinct},
++                {"demand",stats.demand},{"issued",stats.issued},{"slot_wait_us",stats.wait_us},
++                {"prefetch_ready",stats.ready},{"prefetch_pending",stats.pending},
++                {"prefetch_unused",stats.issued-stats.ready-stats.pending},
++                {"drain_us",drain},{"weight_bytes",(stats.demand+stats.issued)*bytes},
++                {"bytes_per_expert",bytes},{"weight_cache_bytes",bytes*cache.capacity()}};
++        result["phases"] = {{"draft",stats.draft},{"verify",stats.verify},
++                            {"replay",stats.replay},{"ar",stats.ar}};
++        if (transfer->file) {
++            result["dram_hits"] = io.dram_hits;
++            result["file_experts"] = io.file_experts;
++            result["file_reads"] = io.file_reads;
++            result["file_bytes"] = io.file_bytes;
++            result["read_us"] = io.read_us;
++        }
++        return result;
++    }
++};
++
++inline std::string down_name(int layer) {
++    return "blk." + std::to_string(layer) + ".ffn_down_exps.weight";
++}
++
++// Read only GGUF metadata. Use GGML's actual quantized row strides.
++inline void print_layout(const char *path) {
++    ggml_context *raw = nullptr;
++    std::unique_ptr<gguf_context, decltype(&gguf_free)> file(
++        gguf_init_from_file(path, {true, &raw}), gguf_free);
++    require(file && raw, "cannot read GGUF tensor metadata");
++    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(raw, ggml_free);
++    Json sizes = Json::object();
++    for (int il = 0; il < 40; ++il) {
++        auto *w = ggml_get_tensor(ctx.get(), down_name(il).c_str());
++        if (!w || w->ne[2] != 256 || w->ne[3] != 1) continue;
++        const auto id = gguf_find_tensor(file.get(), down_name(il).c_str());
++        require(id >= 0 && gguf_get_tensor_size(file.get(), id) == 256*w->nb[2],
++                "unexpected expert tensor size");
++        const auto offset = gguf_get_data_offset(file.get()) + gguf_get_tensor_offset(file.get(), id);
++        sizes[std::to_string(il)] = {{"bytes_per_expert", w->nb[2]}, {"offset", offset}};
++    }
++    std::puts(sizes.dump().c_str());
++}
++
++struct Layer {
++    int id;
++    int slots;
++    size_t bytes;
++    std::uint64_t offset;
++    Json ranking;
++    std::unique_ptr<Projection> projection;
++};
++
++class Session {
++    inline static Session *active = nullptr;
++    std::map<std::string, Layer, std::less<>> layers;
++    ggml_backend_t gpu = nullptr;
++    std::shared_ptr<Transfer> lane;
++    int budget = 0;
++    const BlockState *control = nullptr;
++    bool multi = false;
++
++    struct Sample {
++        int width;
++        double elapsed_us;
++        Traffic traffic;
++    };
++    bool measuring = false;
++    std::vector<OffloadCost> costs;
++    OffloadFeedback feedback;
++    std::vector<Sample> samples;
++    Traffic previous;
++    Clock::time_point start;
++
++    // All CPU workers take the same branch. Only the leader accesses mutable state.
++    static int hook(int ith, ggml_tensor *dst) noexcept {
++        auto &s = *active;
++        if (!s.control) return 0;
++        auto *w = dst->src[0];
++        auto it = s.layers.find(w->name);
++        if (it == s.layers.end()) return 0;
++        if (ith != 0) return 1;
++        auto &layer = it->second;
++        try {
++            if (!layer.projection) {
++                require(ggml_is_contiguous(w) && w->ne[2] == 256 && w->ne[3] == 1 &&
++                        w->buffer && ggml_backend_buffer_is_host(w->buffer),
++                        "expected plain CPU expert weights");
++                require(!s.multi || w->nb[2] == layer.bytes, "GGUF expert stride mismatch");
++                layer.projection = std::make_unique<Projection>(
++                    s.gpu, w, layer.id, layer.slots, s.lane, layer.offset);
++            }
++            auto &stats = layer.projection->stats;
++            const Phase phase = s.control->phase();
++            switch (phase) {
++                case Phase::Draft:  ++stats.draft;  break;
++                case Phase::Verify: ++stats.verify; break;
++                case Phase::Replay: ++stats.replay; break;
++                case Phase::AR:     ++stats.ar;     break;
++                default: throw std::logic_error("projection outside a decode phase");
++            }
++            const auto *table = phase == Phase::Draft && s.budget ? &layer.ranking : nullptr;
++            layer.projection->run(dst, table, s.budget);
++            return 1;
++        } catch (const std::exception &e) {
++            std::fprintf(stderr, "Clover layer %d failed: %s\n", layer.id, e.what());
++            std::abort();
++        }
++    }
++
++public:
++    Session() {
++        const char *config = std::getenv("CLOVER_STAGE_CONFIG");
++        if (!config) return;
++        std::ifstream in(config);
++        Json cfg = Json::parse(in);
++        budget = cfg.at("budget").get<int>();
++        multi = cfg.contains("layers");
++        measuring = cfg.value("measure_rounds", false);
++        if (measuring) {
++            require(cfg.contains("file") && budget == 0, "width study needs demand-only file staging");
++            if (cfg.contains("width_profile")) {
++                for (const auto &c : cfg.at("width_profile")) {
++                    costs.push_back({c.at("width").get<int>(), c.at("continuation").get<double>(),
++                        c.at("core_us").get<double>(), c.at("access_bytes").get<double>(),
++                        c.at("gpu_miss").get<double>(), c.at("host_miss").get<double>(),
++                        c.at("copy_us_per_byte").get<double>(), c.at("read_us_per_byte").get<double>()});
++                }
++                require(!costs.empty(), "empty adaptive profile");
++            }
++        }
++        size_t remaining = multi ? cfg.at("cache_bytes").get<size_t>() : 0;
++        size_t largest = 0;
++        auto add = [&](const Json &row) {
++            int il = row.at("layer").get<int>();
++            int slots = row.at("slots").get<int>();
++            size_t bytes = multi ? row.at("bytes_per_expert").get<size_t>() : 0;
++            require(il >= 0 && il < 40 && slots >= 8 && slots <= 256 && budget >= 0 &&
++                    budget <= slots, "bad staging configuration");
++            if (multi) {
++                require(bytes && bytes <= remaining / slots, "expert cache budget exceeded");
++                remaining -= slots * bytes;
++                largest = std::max(largest, bytes);
++            }
++            const auto offset = cfg.contains("file") ? row.at("offset").get<std::uint64_t>() : 0;
++            Layer layer{il, slots, bytes, offset, budget ? row.at("ranking") : Json{}, nullptr};
++            require(layers.emplace(down_name(il), std::move(layer)).second, "duplicate layer");
++        };
++        if (multi) {
++            for (const auto &row : cfg.at("layers")) add(row);
++        } else {
++            add(cfg);
++        }
++        require(!layers.empty(), "empty layer selection");
++        cuda_check(cudaSetDevice(0));
++        if (multi) lane = std::make_shared<Transfer>(largest);
++        if (cfg.contains("file")) {
++            require(multi, "file cache needs a GGUF layout");
++            lane->file = std::make_unique<FileCache>(cfg.at("file").get<std::string>(),
++                cfg.at("dram_bytes").get<size_t>(), cfg.at("read_bytes").get<size_t>());
++        }
++        gpu = ggml_backend_init_by_name("CUDA0", nullptr);
++        require(gpu != nullptr, "CUDA0 unavailable");
++        active = this;
++        clover_set_stage(hook);
++    }
++    ~Session() {
++        if (gpu) {
++            clover_set_stage(nullptr);
++            active = nullptr;
++            layers.clear();
++            lane.reset();
++            ggml_backend_free(gpu);
++        }
++    }
++
++    static void begin_request() {
++        if (!active) return;
++        for (auto &[_, layer] : active->layers)
++            if (layer.projection) layer.projection->reset();
++        if (active->lane && active->lane->file) active->lane->file->reset();
++        active->feedback = {};
++        active->samples.clear();
++        active->previous = {};
++    }
++    static void begin_round(const BlockState &control) {
++        if (active) active->control = &control;
++    }
++    static int step_width(int maximum, int remaining) {
++        if (!active || !active->measuring) return maximum;
++        auto &s = *active;
++        const int width = s.costs.empty() ? maximum : s.feedback.choose(s.costs, maximum, remaining);
++        s.start = Clock::now();
++        return width;
++    }
++
++    static void end_step(int width, int accepted) {
++        if (!active || !active->measuring) return;
++        auto &s = *active;
++        const double elapsed = std::chrono::duration<double,std::micro>(Clock::now()-s.start).count();
++        Traffic total;
++        for (const auto &[_, layer] : s.layers)
++            if (layer.projection) layer.projection->accumulate(total);
++        const Traffic step = total - s.previous;
++        s.previous = total;
++        s.samples.push_back({width, elapsed, step});
++        s.feedback.observe(width, accepted, step);
++    }
++
++    static Json round_log() {
++        if (!active || !active->measuring) return nullptr;
++        Json rows = Json::array();
++        for (const auto &sample : active->samples) {
++            const auto &t = sample.traffic;
++            rows.push_back({{"width", sample.width}, {"elapsed_us", sample.elapsed_us},
++                {"access_bytes", t.access}, {"device_bytes", t.device}, {"file_bytes", t.file},
++                {"wait_us", t.wait_us}, {"read_us", t.read_us}});
++        }
++        return rows;
++    }
++
++    static Json finish_request() {
++        if (!active) return nullptr;
++        active->control = nullptr;
++        Json stats = Json::object();
++        for (auto &[_, layer] : active->layers) {
++            if (!layer.projection) continue;
++            if (!active->multi) return layer.projection->finish();
++            stats[std::to_string(layer.id)] = layer.projection->finish();
++        }
++        return stats.empty() ? Json(nullptr) : stats;
++    }
++};
++
++} // namespace stage
++} // namespace clover
+--- /dev/null
++++ b/examples/speculative-self/offload_policy.h
+@@ -0,0 +1,77 @@
++#pragma once
++
++#include "width_policy.h"
++#include <cstdint>
++
++namespace clover {
++
++// Bytes count distinct accesses per tile, then device misses, then DRAM misses.
++// The demand-only path waits for the file worker, so read_us is part of wait_us.
++struct Traffic {
++    std::uint64_t access = 0, device = 0, file = 0;
++    double wait_us = 0, read_us = 0;
++
++    Traffic operator-(const Traffic &prev) const {
++        return {access-prev.access, device-prev.device, file-prev.file,
++                wait_us-prev.wait_us, read_us-prev.read_us};
++    }
++};
++
++struct OffloadCost {
++    int width;
++    double continuation, core_us, access_bytes;
++    double gpu_miss, host_miss, copy_us_per_byte, read_us_per_byte;
++};
++
++// Keep each width's calibration prior. Missing denominators supply no evidence.
++struct RecentRate {
++    double sum = 0, weight = 0;
++    constexpr void observe(double numerator, double denominator) {
++        sum *= 0.8;
++        weight *= 0.8;
++        if (denominator > 0) {
++            sum += numerator / denominator;
++            weight += 1;
++        }
++    }
++    constexpr double estimate(double prior) const {
++        return (4 * prior + sum) / (4 + weight);
++    }
++};
++
++struct OffloadFeedback {
++    Feedback acceptance;
++    RecentRate gpu_miss, host_miss, copy_rate, read_rate;
++
++    constexpr void observe(int width, int accepted, const Traffic &t) {
++        acceptance.observe(width, accepted);
++        gpu_miss.observe(t.device, t.access);
++        host_miss.observe(t.file, t.device);
++        copy_rate.observe(std::max(0.0, t.wait_us - t.read_us), t.device);
++        read_rate.observe(t.read_us, t.file);
++    }
++
++    constexpr double cost(const OffloadCost &c, int remaining) const {
++        const double device = c.access_bytes * gpu_miss.estimate(c.gpu_miss);
++        const double file = device * host_miss.estimate(c.host_miss);
++        const double us = c.core_us + device * copy_rate.estimate(c.copy_us_per_byte)
++                          + file * read_rate.estimate(c.read_us_per_byte);
++        return us / acceptance.expected_tokens(c.width, c.continuation, remaining);
++    }
++
++    int choose(const std::vector<OffloadCost> &rows, int maximum, int remaining) const {
++        int width = 0;
++        double best = std::numeric_limits<double>::infinity();
++        for (const auto &c : rows) {
++            if (c.width < 2 || c.width > maximum) continue;
++            const double score = cost(c, remaining);
++            if (score < best || (score == best && c.width < width)) {
++                best = score;
++                width = c.width;
++            }
++        }
++        if (!width) throw std::runtime_error("no valid block width");
++        return width;
++    }
++};
++} // namespace clover
+--- /dev/null
++++ b/examples/speculative-self/routed_batch.h
+@@ -0,0 +1,80 @@
++#pragma once
++
++#include "expert_cache.h"
++#include <array>
++#include <cstdint>
++
++namespace clover {
++
++// IDs are packed as [token][route]. Never split one token's top-k across graphs.
++constexpr int batch_tokens(const int32_t *ids, int tokens, int k, int experts, int capacity) {
++    bool seen[256]{};
++    int count = 0;
++    for (int t = 0; t < tokens; ++t) {
++        for (int j = 0; j < k; ++j) {
++            int id = ids[t*k+j];
++            if (id < 0 || id >= experts || id >= 256)
++                throw std::out_of_range("invalid routed expert ID");
++            if (!seen[id]) {
++                seen[id] = true;
++                if (++count > capacity) return t;
++            }
++        }
++    }
++    return tokens;
++}
++
++// The returned leases pin every slot referenced by the remapped graph.
++struct RoutedBatch {
++    std::array<Lease, 256> pins{};
++    std::vector<int32_t> remapped;
++    int demands = 0;
++    int distinct = 0;
++    int ready = 0;
++    int pending = 0;
++
++    RoutedBatch(ExpertCache &cache, int layer, const int32_t *ids, int size) {
++        // Protect all hits before a miss can evict a required expert.
++        bool touched[256]{};
++        std::vector<Expert> missing;
++        for (int j = 0; j < size; ++j) {
++            const int id = ids[j];
++            auto &pin = pins.at(id);
++            if (touched[id]) continue;
++            touched[id] = true;
++            ++distinct;
++            pin = cache.resident({layer, id});
++            if (!pin) missing.push_back({layer, id});
++            if (pins[id] && cache.claim_prefetch(pins[id])) {
++                if (pins[id]->complete()) ++ready;
++                else ++pending;
++            }
++        }
++        demands = static_cast<int>(missing.size());
++        cache.demand(missing);
++        remapped.reserve(size);
++        for (int j = 0; j < size; ++j) {
++            const int id = ids[j];
++            // Restore recency in route order after reserving all misses together.
++            if (touched[id]) {
++                touched[id] = false;
++                pins[id] = cache.acquire({layer, id});
++            }
++            remapped.push_back(static_cast<int32_t>(pins[id]->index));
++        }
++    }
++
++    void wait() const {
++        for (const auto &s : pins) if (s) s->wait();
++    }
++};
++
++inline int anchor_expert(const std::vector<int32_t> &ids) {
++    std::array<int, 256> freq{};
++    for (int e : ids) ++freq.at(e);
++    int best = ids.front();
++    for (int e : ids) if (freq[e] > freq[best]) best = e;
++    return best;
++}
++
++} // namespace clover
+--- a/examples/speculative-self/speculative-self.cpp
++++ b/examples/speculative-self/speculative-self.cpp
+@@ -1,3 +1,5 @@
++#include "stage_check.h"
++#include "block_check.h"
+ #include "speculative-self.h"
+ #include "speculative-penalty.h"
+ #include "arg.h"
+@@ -75,6 +77,7 @@
+     const bool rollback       = opt.rollback;
+     const int  nv             = llama_vocab_n_tokens(vocab);
+     auto penalties = common_self_penalty_init(vocab, sampling, opt.penalties);
++    clover::stage::Session::begin_request();
+     llama_memory_clear(llama_get_memory(ctx), true);
+     llama_set_causal_attn(ctx, true);
+     llama_set_n_expert_used(ctx, 0);
+@@ -107,11 +110,14 @@
+         text += common_token_to_piece(vocab, t, true);
+         return llama_vocab_is_eog(vocab, t) || int(generated.size()) >= limit;
+     };
++    clover::BlockState control(pos);
+     bool done = emit(pending);
+     while (!done && pos < int(llama_n_ctx_seq(ctx))) {
+         if (!width || pos + width > int(llama_n_ctx_seq(ctx))) {
+             llama_set_n_expert_used(ctx, width ? verify_experts : 0);
+             const bool penalized = penalties.active(1);
++            control.ar(pos);
++            clover::stage::Session::begin_round(control);
+             if (common_self_decode(ctx, { pending }, pos++, true, width == 0 && !penalized ? selection : nullptr)) {
+                 ++gpu_ar;
+                 pending = selected.best[0];
+@@ -123,14 +129,19 @@
+                 }
+                 pending = best(logits.data(), nv);
+             }
++            control.commit();
+             done = emit(pending);
+             continue;
+         }
+-        const auto round = common_self_spec_step(ctx, pos, pending, opt, &penalties);
++        clover::stage::Session::begin_round(control);
++        auto step_opt = opt;
++        step_opt.width = clover::stage::Session::step_width(opt.width, limit - int(generated.size()));
++        const auto round = common_self_spec_step(ctx, pos, pending, step_opt, &penalties, control);
+         const int n = int(round.tokens.size()) - 1;
+         accepted_lengths.push_back(n);
+         ++rounds;
+-        drafted += width - 1;
++        clover::stage::Session::end_step(step_opt.width, n);
++        drafted += step_opt.width - 1;
+         accepted += n;
+         pos += n + 1;
+         gpu_draft += round.gpu_draft;
+@@ -161,6 +172,9 @@
+         { "gpu_draft", gpu_draft },
+         { "gpu_verify", gpu_verify },
+         { "gpu_ar", gpu_ar },
++        { "committed_prefix", control.prefix() },
++        { "stage_rounds", clover::stage::Session::round_log() },
++        { "stage", clover::stage::Session::finish_request() },
+         { "accepted_lengths", accepted_lengths },
+         { "drafted", drafted },
+         { "accepted", accepted },
+@@ -172,6 +186,21 @@
+ }
+ 
+ int main(int argc, char ** argv) try {
++    if (argc == 2 && std::string(argv[1]) == "--clover-control-check") {
++        clover::check_block_control();
++        return 0;
++    }
++    if (argc == 3 && std::strcmp(argv[1], "--clover-layout") == 0) {
++        clover::stage::print_layout(argv[2]);
++        return 0;
++    }
++    if (argc == 2 && std::strcmp(argv[1], "--clover-check") == 0) {
++        common_init();
++        llama_backend_init();
++        clover::stage::self_test();
++        llama_backend_free();
++        return 0;
++    }
+     common_params params;
+     params.sampling.temp = 0.0f;
+     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI, usage)) {
+@@ -184,6 +213,8 @@
+     }
+     params.sampling.backend_sampling = false;
+     params.warmup                    = false;
++    params.no_op_offload = true;
++    params.no_extra_bufts = true;
+     common_init();
+     llama_backend_init();
+     if (opt.rollback) {
+@@ -223,6 +254,7 @@
+     }
+ 
+     const auto *  vocab = llama_model_get_vocab(model);
++    clover::stage::Session stage_session;
+     std::ofstream results;
+     if (const char * path = std::getenv("SPEC_SELF_RESULTS")) {
+         results.open(path);
+--- /dev/null
++++ b/examples/speculative-self/stage_check.h
+@@ -0,0 +1,90 @@
++#pragma once
++
++#include "ggml_stage.h"
++#include <sstream>
++
++namespace clover::stage {
++
++// Small integer inputs keep both the reference and the GPU products exact.
++// No model, tokenizer or trace is needed. This tests Projection, not CPU dispatch.
++inline void self_test() {
++    cuda_check(cudaSetDevice(0));
++    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> gpu(
++        ggml_backend_init_by_name("CUDA0", nullptr), ggml_backend_free);
++    require(gpu != nullptr, "CUDA0 unavailable");
++    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
++        ggml_init({16*1024*1024, nullptr, false}), ggml_free);
++    require(ctx != nullptr, "cannot allocate test tensors");
++
++    constexpr int dim = 128, rows = 32, k = 8, tokens = 3;
++    auto *w = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, rows, 256);
++    auto *x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, k, tokens);
++    auto *ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, k, tokens);
++    auto *y = ggml_mul_mat_id(ctx.get(), w, x, ids);
++    auto *weights = static_cast<float *>(w->data);
++    auto *input = static_cast<float *>(x->data);
++    auto *routes = static_cast<int32_t *>(ids->data);
++    auto *output = static_cast<float *>(y->data);
++    for (int i = 0; i < dim*rows*256; ++i) weights[i] = (i*3 % 19) - 9;
++    for (int i = 0; i < dim*k*tokens; ++i) input[i] = (i % 7) - 3;
++    for (int i = 0; i < k*tokens; ++i) routes[i] = (i/k == 1 ? 128 : 24) + (i*5 % k);
++
++    auto check = [&](const float *matrix, const float *result) {
++        for (int i = 0; i < k*tokens; ++i) {
++            for (int r = 0; r < rows; ++r) {
++                float expected = 0;
++                for (int j = 0; j < dim; ++j)
++                    expected += input[i*dim+j] * matrix[(routes[i]*rows+r)*dim+j];
++                require(result[i*rows+r] == expected, "routed GPU result differs from host dot product");
++            }
++        }
++    };
++    {
++        Projection p(gpu.get(), w, 0, k);
++        p.run(y, nullptr, 0);
++        check(weights, output);
++        require(p.stats.tiles == 3 && p.stats.demand == 24, "unexpected eviction count");
++    }
++    {
++        auto lane = std::make_shared<Transfer>(w->nb[2]);
++        Projection p(gpu.get(), w, 0, 18, lane);
++        auto *w2 = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, rows, 256);
++        auto *matrix = static_cast<float *>(w2->data);
++        for (int i = 0; i < dim*rows*256; ++i) matrix[i] = -weights[i];
++        auto *y2 = ggml_mul_mat_id(ctx.get(), w2, x, ids);
++        Projection other(gpu.get(), w2, 1, 16, lane);
++        Json ranking = {{"default", {180, 181}}};
++        p.run(y, &ranking, 2);
++        check(weights, output);
++        require(p.stats.issued == 2 && p.stats.demand == 16, "missing speculative copies");
++        other.run(y2, nullptr, 0);
++        check(matrix, static_cast<float *>(y2->data));
++        require(other.stats.demand == 16, "layers shared cached weights");
++        routes[0] = 180;
++        routes[1] = 181;
++        std::fill_n(output, rows*k*tokens, 0.0f);
++        p.run(y, nullptr, 0);
++        check(weights, output);
++        require(p.stats.demand == 16 && p.stats.ready + p.stats.pending == 2,
++                "failed to reuse prefetched weights");
++    }
++    {
++        // Force device eviction and reuse the first eight host entries.
++        auto lane = std::make_shared<Transfer>(w->nb[2]);
++        std::string blob = "prefix";
++        blob.append(reinterpret_cast<const char *>(weights), ggml_nbytes(w));
++        lane->file = std::make_unique<FileCache>(
++            std::make_unique<std::istringstream>(blob), 16*w->nb[2], 4*w->nb[2]);
++        Projection p(gpu.get(), w, 0, 8, lane, 6);
++        routes[0] = 24;
++        routes[1] = 29;
++        p.run(y, nullptr, 0);
++        check(weights, output);
++        const auto stats = p.finish();
++        require(stats.at("file_reads") == 4 && stats.at("dram_hits") == 8,
++                "file staging did not reuse the host cache");
++    }
++    std::puts("Clover CUDA projection check passed (FP32, isolation, prefetch and file staging)");
++}
++
++} // namespace clover::stage
+--- /dev/null
++++ b/examples/speculative-self/width_policy.h
+@@ -0,0 +1,90 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <fstream>
++#include <limits>
++#include <stdexcept>
++#include <utility>
++#include <vector>
++
++namespace clover {
++
++// Each row describes one complete draft + verify (+ possible replay) round.
++// Non-copy compute and actual transfer stalls must not be counted twice.
++struct WidthCost {
++    int width;
++    double compute_us;
++    double accesses;
++    double hit_rate;
++    double hidden_us;
++    double continuation;
++};
++
++inline std::vector<WidthCost> read_profile(const char *path) {
++    std::ifstream in(path);
++    std::vector<WidthCost> rows;
++    WidthCost item{};
++    while (in >> std::ws && !in.eof()) {
++        if (!(in >> item.width >> item.compute_us >> item.accesses >> item.hit_rate >>
++              item.hidden_us >> item.continuation) ||
++            item.width < 2 || item.width > 32 || item.compute_us <= 0 || item.accesses < 0 ||
++            item.hit_rate < 0 || item.hit_rate > 1 || item.hidden_us < 0 ||
++            item.hidden_us > item.compute_us || item.continuation < 0 || item.continuation > 1) {
++            throw std::runtime_error("invalid width profile");
++        }
++        rows.push_back(item);
++    }
++    if (rows.empty()) throw std::runtime_error("empty or unreadable width profile");
++    return rows;
++}
++
++struct Feedback {
++    double successes = 0;
++    double trials = 0;
++    // Count only the observed prefix and the first rejection. The rest is censored.
++    constexpr void observe(int width, int accepted) {
++        successes = 0.8 * successes + accepted;
++        trials = 0.8 * trials + accepted + (accepted < width - 1 ? 1 : 0);
++    }
++
++    constexpr double expected_tokens(int width, double continuation, int remaining) const {
++        const double p = (8 * continuation + successes) / (8 + trials);
++        double yield = 1.0;
++        for (int j = 1; j < std::min(remaining, width); ++j) yield = 1 + p * yield;
++        return yield;
++    }
++
++    constexpr double cost(const WidthCost &row, double transfer_us, int remaining) const {
++        const double copy = row.accesses * (1 - row.hit_rate) * transfer_us;
++        return (row.compute_us + std::max(0.0, copy - row.hidden_us)) /
++               expected_tokens(row.width, row.continuation, remaining);
++    }
++};
++
++class WidthPolicy {
++    std::vector<WidthCost> rows;
++    double transfer_us;
++    Feedback history;
++public:
++    WidthPolicy(std::vector<WidthCost> costs, double copy_us)
++        : rows(std::move(costs)), transfer_us(copy_us) {}
++
++    void observe(int width, int accepted) { history.observe(width, accepted); }
++
++    int choose(int max_width, int remaining) const {
++        double best = std::numeric_limits<double>::infinity();
++        int choice = 0;
++        for (const auto &row : rows) {
++            if (row.width > max_width) continue;
++            const double cost = history.cost(row, transfer_us, remaining);
++            if (cost < best || (cost == best && row.width < choice)) {
++                best = cost;
++                choice = row.width;
++            }
++        }
++        if (!choice) throw std::runtime_error("no candidate within runner width");
++        return choice;
++    }
++};
++} // namespace clover
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1,3 +1,14 @@
++struct ggml_tensor;
++typedef int (*clover_stage_fn)(int, struct ggml_tensor *);
++static clover_stage_fn clover_stage = 0;
++#ifdef __cplusplus
++extern "C"
++#endif
++void clover_set_stage(clover_stage_fn hook);
++#ifdef __cplusplus
++extern "C"
++#endif
++void clover_set_stage(clover_stage_fn hook) { clover_stage = hook; }
+ #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
+ #define _USE_MATH_DEFINES // For M_PI on MSVC
+ 
+@@ -1830,7 +1841,9 @@
+             } break;
+         case GGML_OP_MUL_MAT_ID:
+             {
+-                ggml_compute_forward_mul_mat_id(params, tensor);
++                if (!clover_stage || !clover_stage(params->ith, tensor)) {
++                    ggml_compute_forward_mul_mat_id(params, tensor);
++                }
+             } break;
+         case GGML_OP_OUT_PROD:
+             {

@@ -1,0 +1,11 @@
+{
+  "commit": "1a9fed72beb18d69b01f11d8ad5db5c7aa99733f",
+  "source": "https://github.com/DiffuSpace/dllm.cpp",
+  "blobs": {
+    "examples/speculative-self/speculative-self.cpp": "6e15fe678800b62a85d359a613d48d8ca30ed9f5",
+    "examples/speculative-self/CMakeLists.txt": "6a10ae9c009cdb8ba9d9660a8445a9fab383fc6e",
+    "ggml/src/ggml-cpu/ggml-cpu.c": "cd5c61a81879a1e1baa3f42ee602a587da10d1a3",
+    "common/speculative-self.cpp": "3d1b6039c256e1c0105ee122b28e731283816a77",
+    "common/speculative-self.h": "ce0b8dc3842e0279c1977dbe2e59cfdc853d62bc"
+  }
+}

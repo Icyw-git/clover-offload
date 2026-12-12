@@ -134,8 +134,18 @@ drafted += width - 1;
 { "accepted_lengths", accepted_lengths },
 """
         cpu = "    ggml_compute_forward_mul_mat_id(params, tensor);"
+        header = "self_spec_round common_self_spec_step(int pos, const common_self_penalty * penalties = nullptr);"
+        step = """self_spec_round common_self_spec_step(int pos, const common_self_penalty * penalties) {
+    const int width = opt.width;
+    result.draft_s = seconds(t);
+    result.verify_s = seconds(t);
+    result.commit_s = seconds(t);
+}
+"""
         with patch.object(
-            stage_patch.subprocess, "check_output", side_effect=["revision\n", runner, cpu]
+            stage_patch.subprocess,
+            "check_output",
+            side_effect=["revision\n", runner, cpu, step, header],
         ) as git, redirect_stdout(io.StringIO()):
             stage_patch.audit(Path("source"))
         self.assertEqual(
@@ -146,7 +156,13 @@ drafted += width - 1;
             stage_patch.check_hooks(runner.replace("common_self_spec_step", "removed"), cpu)
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "preview"
-            source_files = [runner.encode(), b"set(TARGET llama-speculative-self)\n", cpu.encode()]
+            source_files = [
+                runner.encode(),
+                b"set(TARGET llama-speculative-self)\n",
+                cpu.encode(),
+                step.encode(),
+                header.encode(),
+            ]
             with patch.object(stage_patch, "audit", return_value="revision"), patch.object(
                 stage_patch.subprocess, "check_output", side_effect=source_files
             ):
@@ -156,3 +172,20 @@ drafted += width - 1;
             self.assertIn("+++ b/ggml/src/ggml-cpu/ggml-cpu.c", diff)
             self.assertIn("step_opt, &penalties", diff)
             self.assertEqual((root / "revision.txt").read_text().strip(), "revision")
+
+            cpu_root = Path(folder) / "control"
+            before = {
+                stage_patch.RUNNER: runner.encode(),
+                stage_patch.HEADER: header.encode(),
+                stage_patch.STEP: step.encode(),
+            }
+            stage_patch.render(before, cpu_root, "revision", cpu_control=True)
+            control = (cpu_root / "dllm-control.patch").read_text()
+            self.assertIn("control.accept(n, opt.rollback)", control)
+            self.assertIn("control.ar(pos)", control)
+            self.assertIn("committed_prefix", control)
+            self.assertIn("--clover-control-check", control)
+            self.assertIn("static_assert(block_test()", control)
+            self.assertNotIn("CUDA", control)
+            self.assertNotIn("clover_set_stage", control)
+            self.assertNotIn("ggml-cpu.c", control)

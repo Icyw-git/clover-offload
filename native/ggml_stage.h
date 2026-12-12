@@ -2,6 +2,7 @@
 
 // Experimental standalone-runner adapter. Selected CPU MoE down projections,
 // one CUDA device. GGML performs the quantized matmul unchanged.
+#include "block_state.h"
 #include "routed_batch.h"
 #include "offload_policy.h"
 #include "file_cache.h"
@@ -99,6 +100,7 @@ struct Transfer {
 struct Stats {
     size_t calls = 0, tiles = 0, distinct = 0, demand = 0, issued = 0;
     size_t ready = 0, pending = 0;
+    size_t draft = 0, verify = 0, replay = 0, ar = 0;
     double wait_us = 0;
 };
 
@@ -222,6 +224,8 @@ public:
                 {"prefetch_unused",stats.issued-stats.ready-stats.pending},
                 {"drain_us",drain},{"weight_bytes",(stats.demand+stats.issued)*bytes},
                 {"bytes_per_expert",bytes},{"weight_cache_bytes",bytes*cache.capacity()}};
+        result["phases"] = {{"draft",stats.draft},{"verify",stats.verify},
+                            {"replay",stats.replay},{"ar",stats.ar}};
         if (transfer->file) {
             result["dram_hits"] = io.dram_hits;
             result["file_experts"] = io.file_experts;
@@ -264,7 +268,6 @@ struct Layer {
     std::uint64_t offset;
     Json ranking;
     std::unique_ptr<Projection> projection;
-    bool draft = false;
 };
 
 class Session {
@@ -273,7 +276,7 @@ class Session {
     ggml_backend_t gpu = nullptr;
     std::shared_ptr<Transfer> lane;
     int budget = 0;
-    bool decoding = false;
+    const BlockState *control = nullptr;
     bool multi = false;
 
     struct Sample {
@@ -291,7 +294,7 @@ class Session {
     // All CPU workers take the same branch. Only the leader accesses mutable state.
     static int hook(int ith, ggml_tensor *dst) noexcept {
         auto &s = *active;
-        if (!s.decoding) return 0;
+        if (!s.control) return 0;
         auto *w = dst->src[0];
         auto it = s.layers.find(w->name);
         if (it == s.layers.end()) return 0;
@@ -306,9 +309,17 @@ class Session {
                 layer.projection = std::make_unique<Projection>(
                     s.gpu, w, layer.id, layer.slots, s.lane, layer.offset);
             }
-            const auto *table = layer.draft && s.budget ? &layer.ranking : nullptr;
+            auto &stats = layer.projection->stats;
+            const Phase phase = s.control->phase();
+            switch (phase) {
+                case Phase::Draft:  ++stats.draft;  break;
+                case Phase::Verify: ++stats.verify; break;
+                case Phase::Replay: ++stats.replay; break;
+                case Phase::AR:     ++stats.ar;     break;
+                default: throw std::logic_error("projection outside a decode phase");
+            }
+            const auto *table = phase == Phase::Draft && s.budget ? &layer.ranking : nullptr;
             layer.projection->run(dst, table, s.budget);
-            layer.draft = false;
             return 1;
         } catch (const std::exception &e) {
             std::fprintf(stderr, "Clover layer %d failed: %s\n", layer.id, e.what());
@@ -391,10 +402,8 @@ public:
         active->samples.clear();
         active->previous = {};
     }
-    static void begin_round(bool speculative) {
-        if (!active) return;
-        for (auto &[_, layer] : active->layers) layer.draft = speculative;
-        active->decoding = true;
+    static void begin_round(const BlockState &control) {
+        if (active) active->control = &control;
     }
     static int step_width(int maximum, int remaining) {
         if (!active || !active->measuring) return maximum;
@@ -431,7 +440,7 @@ public:
 
     static Json finish_request() {
         if (!active) return nullptr;
-        active->decoding = false;
+        active->control = nullptr;
         Json stats = Json::object();
         for (auto &[_, layer] : active->layers) {
             if (!layer.projection) continue;
