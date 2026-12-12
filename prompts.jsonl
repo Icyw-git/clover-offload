@@ -1,0 +1,30 @@
+{"task":"math","prompt":"Prove that the sum of any two odd integers is even and give an example."}
+{"task":"code","prompt":"Implement an iterative binary search in Python that returns the first matching index. Explain the loop invariant."}
+{"task":"chat","prompt":"Explain to a new student how to keep a clear engineering lab notebook."}
+{"task":"math","prompt":"A tank fills in six hours and drains in nine. Starting empty, how long will it take to fill with both taps open? Explain."}
+{"task":"code","prompt":"Write a Python function that merges two sorted lists without mutating them. Include three tests."}
+{"task":"chat","prompt":"Draft a polite email requesting a meeting to discuss a project timeline."}
+{"task":"math","prompt":"Find all real solutions of x^4 - 5x^2 + 4 = 0 and justify completeness."}
+{"task":"code","prompt":"Write a Python function that returns the length of the longest substring without repeated characters. Include tests."}
+{"task":"chat","prompt":"Describe how to organize a small research reading group with rotating responsibilities."}
+{"task":"math","prompt":"What is the probability that two fair dice sum to at least nine? Enumerate the cases."}
+{"task":"code","prompt":"Implement a queue using two stacks in Python and explain amortized complexity."}
+{"task":"chat","prompt":"Explain how night and day occur to a ten-year-old."}
+{"task":"math","prompt":"Show that the sum of the first n positive odd integers is n squared using induction."}
+{"task":"code","prompt":"Write a Python function that groups anagrams while preserving first occurrence order and include an example."}
+{"task":"chat","prompt":"Suggest a plan to prepare a five-minute presentation on renewable energy."}
+{"task":"math","prompt":"How many paths go from (0,0) to (5,4) moving only right and up and avoiding (2,2)? Show your work."}
+{"task":"code","prompt":"Write a Python iterator that yields overlapping windows of width k from any iterable. Add two tests."}
+{"task":"chat","prompt":"Compare cycling and walking for a daily commute. Give a balanced recommendation."}
+{"task":"math","prompt":"Find the minimum of x + 16/x for x positive and show when equality holds."}
+{"task":"code","prompt":"Implement breadth-first search in Python to compute shortest distances in an unweighted graph."}
+{"task":"chat","prompt":"Explain the difference between weather and climate with everyday examples."}
+{"task":"math","prompt":"A sequence starts at 3 and follows a(n+1)=2a(n)+1. Derive a closed form for n starting at zero."}
+{"task":"code","prompt":"Write a stable insertion sort in Python. Explain what makes it stable and test duplicate keys."}
+{"task":"chat","prompt":"Write a short story about a library that opens only at dawn."}
+{"task":"math","prompt":"Compute the remainder when 7^100 is divided by 13. Explain your method."}
+{"task":"code","prompt":"Implement a bounded least recently used cache with Python OrderedDict. Include an eviction test."}
+{"task":"chat","prompt":"Give practical feedback on a research abstract that lacks a clear objective and conclusion."}
+{"task":"math","prompt":"Find the area of a triangle with sides 13, 14, and 15. Derive the answer step by step."}
+{"task":"code","prompt":"Write a Python function to merge overlapping closed intervals, including empty input. Show three tests."}
+{"task":"chat","prompt":"Describe how to teach basic probability using a deck of playing cards."}
