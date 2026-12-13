@@ -310,7 +310,10 @@ def render(before, root, commit, cpu_control=False):
         target.write_bytes(data)
     install(root, cpu_control)
     diff = []
-    for target in sorted(root.rglob("*")):
+    for target in sorted(
+        root.rglob("*"),
+        key=lambda p: (p.relative_to(root).as_posix().lower(), p.relative_to(root).as_posix()),
+    ):
         if not target.is_file():
             continue
         path = target.relative_to(root).as_posix()
