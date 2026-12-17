@@ -28,10 +28,15 @@ def passes(path, requests, measured, layers=40):
                 for phase, count in phases:
                     for layer in range(layers):
                         record = next(lines, None)
+                        # dllm.cpp prunes non-output rows on the final layer of replay when only the boundary token needs logits.
+                        allowed_rows = (
+                            (count, 1) if phase == "replay" and layer == layers - 1 else (count,)
+                        )
                         if (
                             not isinstance(record, list)
+                            or len(record) != 2
                             or record[0] != layer
-                            or len(record[1]) != count
+                            or len(record[1]) not in allowed_rows
                         ):
                             raise ValueError(
                                 f"{path}: incomplete {phase} at {ordinal}/{rnd}/{layer}"

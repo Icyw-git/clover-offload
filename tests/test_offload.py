@@ -1,7 +1,10 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 from clover_offload.models.offload import Config, DraftPredictor, Timeline, metrics
-from clover_offload.replay.replay import simulate
+from clover_offload.replay.replay import passes, simulate
 
 
 def model(**kwargs):
@@ -131,3 +134,42 @@ class Policies(unittest.TestCase):
             self.assertAlmostEqual(
                 r["stall_ms_per_token"] + r["overlap_ms_per_token"], r["bytes_per_token"] / 1e6
             )
+
+
+class ReplayPassesTests(unittest.TestCase):
+    @staticmethod
+    def _write_routes(directory, *, replay_layer0_rows=2, replay_layer1_rows=2, verify_layer1_rows=4):
+        path = Path(directory) / "routes.jsonl"
+        experts = [0, 1, 2, 3, 4, 5, 6, 7]
+        records = [
+            {"request": 0, "round": 0},
+            [0, [experts] * 4],
+            [1, [experts] * 4],
+            [0, [experts] * 4],
+            [1, [experts] * verify_layer1_rows],
+            [0, [experts] * replay_layer0_rows],
+            [1, [experts] * replay_layer1_rows],
+        ]
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        return path
+
+    def test_replay_accepts_pruned_final_layer_and_full_rows(self):
+        requests = [{"dataset_index": 0}]
+        measured = {0: {"width": 4, "accepted_lengths": [1], "rollback": False, "tokens": [0, 1]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            for final_rows in (2, 1):
+                path = self._write_routes(tmp, replay_layer1_rows=final_rows)
+                events = list(passes(path, requests, measured, layers=2))
+                self.assertEqual(len(events), 6)
+                self.assertEqual(len(events[-1][4]), 8 * final_rows)
+
+    def test_replay_rejects_pruned_non_final_layer_or_wrong_phase(self):
+        requests = [{"dataset_index": 0}]
+        measured = {0: {"width": 4, "accepted_lengths": [1], "rollback": False, "tokens": [0, 1]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_replay = self._write_routes(tmp, replay_layer0_rows=1, replay_layer1_rows=1)
+            with self.assertRaisesRegex(ValueError, "incomplete replay at 0/0/0"):
+                list(passes(bad_replay, requests, measured, layers=2))
+            bad_verify = self._write_routes(tmp, verify_layer1_rows=1, replay_layer1_rows=1)
+            with self.assertRaisesRegex(ValueError, "incomplete verify at 0/0/1"):
+                list(passes(bad_verify, requests, measured, layers=2))
